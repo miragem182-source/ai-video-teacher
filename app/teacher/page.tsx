@@ -7,9 +7,11 @@ import {
   useEffect,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import { useRouter } from "next/navigation";
 import { GoogleGenAI, Modality, Type } from "@google/genai";
+import { animate, createTimeline } from "animejs";
 
 /* =========================================================
    TYPES
@@ -25,44 +27,129 @@ type TeacherLine = {
 type WhiteboardItem =
   | {
       type: "text";
+      id?: string;
       x: number;
       y: number;
       text: string;
       size?: number;
       weight?: number;
+      color?: string;
     }
   | {
       type: "line";
+      id?: string;
       x1: number;
       y1: number;
       x2: number;
       y2: number;
       width?: number;
+      color?: string;
     }
   | {
       type: "circle";
+      id?: string;
       cx: number;
       cy: number;
       r: number;
       width?: number;
+      color?: string;
+      fill?: string;
+      fillOpacity?: number;
     }
   | {
       type: "arrow";
+      id?: string;
       x1: number;
       y1: number;
       x2: number;
       y2: number;
       width?: number;
+      color?: string;
     }
   | {
       type: "rect";
+      id?: string;
       x: number;
       y: number;
       width: number;
       height: number;
       rx?: number;
       strokeWidth?: number;
-    };
+      color?: string;
+      fill?: string;
+      fillOpacity?: number;
+    }
+  | {
+      type: "ellipse";
+      id?: string;
+      cx: number;
+      cy: number;
+      rx: number;
+      ry: number;
+      width?: number;
+      color?: string;
+      fill?: string;
+      fillOpacity?: number;
+    }
+  | {
+      type: "polygon";
+      id?: string;
+      points: string;
+      width?: number;
+      color?: string;
+      fill?: string;
+      fillOpacity?: number;
+    }
+  | {
+      type: "path";
+      id?: string;
+      d: string;
+      width?: number;
+      color?: string;
+      fill?: string;
+      fillOpacity?: number;
+      lineCap?: "round" | "square" | "butt";
+      lineJoin?: "round" | "bevel" | "miter";
+      tx?: number;
+      ty?: number;
+      scale?: number;
+      rotation?: number;
+      points?: string;
+      closed?: boolean;
+    }
+
+
+type LearningMode = "learn" | "practice" | "test" | "revision" | "exam";
+
+type StudyMaterial = {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
+  addedAt: string;
+};
+
+type MasteryRecord = {
+  topic: string;
+  score: number;
+  status: "weak" | "improving" | "strong";
+  lastReviewed: string;
+};
+
+type QuizQuestion = {
+  id: string;
+  question: string;
+  answer?: string;
+  options?: string[];
+};
+
+type StudyPlanItem = {
+  id: string;
+  title: string;
+  topic: string;
+  minutes: number;
+  completed: boolean;
+};
 
 /* =========================================================
    WHITEBOARD HELPERS
@@ -100,6 +187,66 @@ function parseMaybeJson(value: unknown): any {
   return current;
 }
 
+function pointsToSmoothPath(points: unknown, closed = false): string {
+  let pairs: Array<[number, number]> = [];
+
+  if (Array.isArray(points)) {
+    pairs = points
+      .map((point: any) => {
+        if (Array.isArray(point)) {
+          return [
+            numberOr(point[0], 0),
+            numberOr(point[1], 0),
+          ] as [number, number];
+        }
+
+        return [
+          numberOr(point?.x, 0),
+          numberOr(point?.y, 0),
+        ] as [number, number];
+      })
+      .filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y));
+  } else if (typeof points === "string") {
+    pairs = points
+      .trim()
+      .split(/\\s+/)
+      .map((pair) => {
+        const [x, y] = pair.split(",").map(Number);
+        return [x, y] as [number, number];
+      })
+      .filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y));
+  }
+
+  if (pairs.length < 2) return "";
+
+  const clean = pairs.map(([x, y]) => [
+    clamp(x, 0, WHITEBOARD_WIDTH),
+    clamp(y, 0, WHITEBOARD_HEIGHT),
+  ] as [number, number]);
+
+  if (clean.length === 2) {
+    const [a, b] = clean;
+    return `M ${a[0]} ${a[1]} L ${b[0]} ${b[1]}${closed ? " Z" : ""}`;
+  }
+
+  let d = `M ${clean[0][0]} ${clean[0][1]}`;
+
+  for (let i = 1; i < clean.length - 1; i += 1) {
+    const [x, y] = clean[i];
+    const [nx, ny] = clean[i + 1];
+    const mx = (x + nx) / 2;
+    const my = (y + ny) / 2;
+    d += ` Q ${x} ${y} ${mx} ${my}`;
+  }
+
+  const last = clean[clean.length - 1];
+  const prev = clean[clean.length - 2];
+  d += ` Q ${prev[0]} ${prev[1]} ${last[0]} ${last[1]}`;
+
+  if (closed) d += " Z";
+  return d;
+}
+
 function normalizeWhiteboardItem(value: any): WhiteboardItem | null {
   if (!value || typeof value !== "object") return null;
 
@@ -107,14 +254,30 @@ function normalizeWhiteboardItem(value: any): WhiteboardItem | null {
     .trim()
     .toLowerCase();
 
+  const normalizedType = String(value.type ?? value.kind ?? "")
+    .trim()
+    .toLowerCase();
+
   const type =
-    rawType === "rectangle"
+    normalizedType === "rectangle"
       ? "rect"
-      : rawType === "box"
+      : normalizedType === "box"
         ? "rect"
-        : rawType === "arrowline"
+        : normalizedType === "arrowline"
           ? "arrow"
-          : rawType;
+          : normalizedType === "curve" || normalizedType === "bezier"
+            ? "path"
+            : normalizedType === "draw" || normalizedType === "object" || normalizedType === "scene_object"
+              ? "path"
+              : normalizedType;
+
+  const id =
+    typeof value.id === "string" && value.id.trim()
+      ? value.id.trim()
+      : undefined;
+
+  const color =
+    typeof value.color === "string" ? value.color : undefined;
 
   if (type === "text") {
     const textValue =
@@ -130,11 +293,13 @@ function normalizeWhiteboardItem(value: any): WhiteboardItem | null {
 
     return {
       type: "text",
+      id,
       x: clamp(numberOr(value.x, 80), 0, WHITEBOARD_WIDTH),
       y: clamp(numberOr(value.y, 100), 20, WHITEBOARD_HEIGHT),
       text,
       size: clamp(numberOr(value.size, 30), 12, 80),
       weight: clamp(numberOr(value.weight, 500), 300, 900),
+      color,
     };
   }
 
@@ -142,49 +307,21 @@ function normalizeWhiteboardItem(value: any): WhiteboardItem | null {
     const start = value.start ?? value.from ?? {};
     const end = value.end ?? value.to ?? {};
 
-    const x1 = clamp(
-      numberOr(value.x1 ?? start.x, 100),
-      0,
-      WHITEBOARD_WIDTH
-    );
-
-    const y1 = clamp(
-      numberOr(value.y1 ?? start.y, 100),
-      0,
-      WHITEBOARD_HEIGHT
-    );
-
-    const x2 = clamp(
-      numberOr(value.x2 ?? end.x, 300),
-      0,
-      WHITEBOARD_WIDTH
-    );
-
-    const y2 = clamp(
-      numberOr(value.y2 ?? end.y, 200),
-      0,
-      WHITEBOARD_HEIGHT
-    );
-
-    if (type === "arrow") {
-      return {
-        type: "arrow",
-        x1,
-        y1,
-        x2,
-        y2,
-        width: clamp(numberOr(value.width, 4), 1, 15),
-      };
-    }
+    const x1 = clamp(numberOr(value.x1 ?? start.x, 100), 0, WHITEBOARD_WIDTH);
+    const y1 = clamp(numberOr(value.y1 ?? start.y, 100), 0, WHITEBOARD_HEIGHT);
+    const x2 = clamp(numberOr(value.x2 ?? end.x, 300), 0, WHITEBOARD_WIDTH);
+    const y2 = clamp(numberOr(value.y2 ?? end.y, 200), 0, WHITEBOARD_HEIGHT);
 
     return {
-      type: "line",
+      type,
+      id,
       x1,
       y1,
       x2,
       y2,
-      width: clamp(numberOr(value.width, 4), 1, 15),
-    };
+      width: clamp(numberOr(value.width, 4), 1, 20),
+      color,
+    } as WhiteboardItem;
   }
 
   if (type === "circle") {
@@ -192,40 +329,113 @@ function normalizeWhiteboardItem(value: any): WhiteboardItem | null {
 
     return {
       type: "circle",
-      cx: clamp(
-        numberOr(value.cx ?? center.x, 300),
-        0,
-        WHITEBOARD_WIDTH
-      ),
-      cy: clamp(
-        numberOr(value.cy ?? center.y, 250),
-        0,
-        WHITEBOARD_HEIGHT
-      ),
+      id,
+      cx: clamp(numberOr(value.cx ?? center.x, 300), 0, WHITEBOARD_WIDTH),
+      cy: clamp(numberOr(value.cy ?? center.y, 250), 0, WHITEBOARD_HEIGHT),
       r: clamp(numberOr(value.r ?? value.radius, 80), 5, 400),
-      width: clamp(numberOr(value.width, 4), 1, 15),
+      width: clamp(numberOr(value.width ?? value.strokeWidth, 4), 1, 20),
+      color,
+      fill: typeof value.fill === "string" ? value.fill : undefined,
+      fillOpacity: clamp(numberOr(value.fillOpacity, 0), 0, 1),
     };
   }
 
   if (type === "rect") {
     return {
       type: "rect",
+      id,
       x: clamp(numberOr(value.x, 100), 0, WHITEBOARD_WIDTH),
       y: clamp(numberOr(value.y, 100), 0, WHITEBOARD_HEIGHT),
-      width: clamp(
-        numberOr(value.width, 250),
-        10,
-        WHITEBOARD_WIDTH
-      ),
-      height: clamp(
-        numberOr(value.height, 150),
-        10,
-        WHITEBOARD_HEIGHT
-      ),
+      width: clamp(numberOr(value.width, 250), 10, WHITEBOARD_WIDTH),
+      height: clamp(numberOr(value.height, 150), 10, WHITEBOARD_HEIGHT),
       rx: clamp(numberOr(value.rx, 12), 0, 60),
-      strokeWidth: clamp(numberOr(value.strokeWidth, 4), 1, 15),
+      strokeWidth: clamp(numberOr(value.strokeWidth, 4), 1, 20),
+      color,
+      fill: typeof value.fill === "string" ? value.fill : undefined,
+      fillOpacity: clamp(numberOr(value.fillOpacity, 0), 0, 1),
     };
   }
+
+  if (type === "ellipse") {
+    const center = value.center ?? {};
+
+    return {
+      type: "ellipse",
+      id,
+      cx: clamp(numberOr(value.cx ?? center.x, 300), 0, WHITEBOARD_WIDTH),
+      cy: clamp(numberOr(value.cy ?? center.y, 250), 0, WHITEBOARD_HEIGHT),
+      rx: clamp(numberOr(value.rx ?? value.radiusX, 120), 5, 500),
+      ry: clamp(numberOr(value.ry ?? value.radiusY, 80), 5, 400),
+      width: clamp(numberOr(value.width ?? value.strokeWidth, 4), 1, 20),
+      color,
+      fill: typeof value.fill === "string" ? value.fill : undefined,
+      fillOpacity: clamp(numberOr(value.fillOpacity, 0), 0, 1),
+    };
+  }
+
+  if (type === "polygon") {
+    const rawPoints = Array.isArray(value.points)
+      ? value.points
+          .map(
+            (point: any) =>
+              `${numberOr(point?.x, 0)},${numberOr(point?.y, 0)}`
+          )
+          .join(" ")
+      : String(value.points ?? "").trim();
+
+    if (!rawPoints) return null;
+
+    return {
+      type: "polygon",
+      id,
+      points: rawPoints,
+      width: clamp(numberOr(value.width ?? value.strokeWidth, 4), 1, 20),
+      color,
+      fill: typeof value.fill === "string" ? value.fill : undefined,
+      fillOpacity: clamp(numberOr(value.fillOpacity, 0), 0, 1),
+    };
+  }
+
+  if (type === "path" || type === "freehand" || type === "scribble") {
+    const closed =
+      Boolean(value.closed) ||
+      Boolean(value.closePath) ||
+      Boolean(value.fill && value.fill !== "none");
+
+    const dFromValue = String(
+      value.d ?? value.path ?? value.svgPath ?? ""
+    ).trim();
+
+    const d =
+      dFromValue ||
+      pointsToSmoothPath(value.points, closed);
+
+    if (!d) return null;
+
+    return {
+      type: "path",
+      id,
+      d,
+      width: clamp(numberOr(value.width ?? value.strokeWidth, 5), 1, 24),
+      color,
+      fill: typeof value.fill === "string" ? value.fill : undefined,
+      fillOpacity: clamp(numberOr(value.fillOpacity, closed ? 0.22 : 0), 0, 1),
+      lineCap:
+        value.lineCap === "square" || value.lineCap === "butt"
+          ? value.lineCap
+          : "round",
+      lineJoin:
+        value.lineJoin === "bevel" || value.lineJoin === "miter"
+          ? value.lineJoin
+          : "round",
+      points:
+        typeof value.points === "string"
+          ? value.points
+          : undefined,
+      closed,
+    };
+  }
+
 
   return null;
 }
@@ -305,6 +515,165 @@ function extractWhiteboardPayload(call: any): {
         : undefined,
     items,
   };
+}
+
+
+type ArtistPayload = {
+  title?: string;
+  mode: "replace" | "add" | "update";
+  items: WhiteboardItem[];
+  operations: any[];
+};
+
+function extractArtistPayload(call: any): ArtistPayload {
+  const args = parseMaybeJson(call?.args ?? {});
+  const payload = parseMaybeJson(
+    args?.payload ??
+      (args?.items || args?.drawing || args?.elements || args?.objects
+        ? args
+        : args)
+  ) ?? {};
+
+  const modeRaw = String(
+    args?.mode ?? payload?.mode ?? "replace"
+  ).toLowerCase();
+
+  const mode =
+    modeRaw === "add" || modeRaw === "update"
+      ? modeRaw
+      : "replace";
+
+  const rawItems =
+    Array.isArray(payload?.items)
+      ? payload.items
+      : Array.isArray(payload?.drawing)
+        ? payload.drawing
+        : Array.isArray(payload?.elements)
+          ? payload.elements
+          : Array.isArray(payload?.objects)
+            ? payload.objects
+            : [];
+
+  const items = rawItems
+    .map((item: any) => normalizeWhiteboardItem(item))
+    .filter(Boolean) as WhiteboardItem[];
+
+  return {
+    title:
+      typeof payload?.title === "string"
+        ? payload.title
+        : undefined,
+    mode,
+    items,
+    operations: Array.isArray(payload?.operations)
+      ? payload.operations
+      : [],
+  };
+}
+
+
+function translateWhiteboardItem(
+  item: WhiteboardItem,
+  dx: number,
+  dy: number
+): WhiteboardItem {
+  switch (item.type) {
+    case "text":
+      return { ...item, x: item.x + dx, y: item.y + dy };
+    case "line":
+    case "arrow":
+      return {
+        ...item,
+        x1: item.x1 + dx,
+        y1: item.y1 + dy,
+        x2: item.x2 + dx,
+        y2: item.y2 + dy,
+      };
+    case "circle":
+      return { ...item, cx: item.cx + dx, cy: item.cy + dy };
+    case "rect":
+      return { ...item, x: item.x + dx, y: item.y + dy };
+    case "ellipse":
+      return { ...item, cx: item.cx + dx, cy: item.cy + dy };
+    case "polygon": {
+      const points = item.points
+        .split(/\s+/)
+        .map((pair) => {
+          const [x, y] = pair.split(",").map(Number);
+          return `${(Number.isFinite(x) ? x : 0) + dx},${(Number.isFinite(y) ? y : 0) + dy}`;
+        })
+        .join(" ");
+      return { ...item, points };
+    }
+    case "path":
+      // Path geometry is local SVG geometry. Keep it intact and transform the
+      // wrapper instead, so arbitrary Bézier curves can be moved safely.
+      return {
+        ...item,
+        tx: (item.tx ?? 0) + dx,
+        ty: (item.ty ?? 0) + dy,
+      };
+    default:
+      return item;
+  }
+}
+
+function mergeWhiteboardItem(
+  current: WhiteboardItem,
+  rawPatch: any
+): WhiteboardItem {
+  const patch = parseMaybeJson(rawPatch) ?? {};
+  if (!patch || typeof patch !== "object") return current;
+
+  // The model sometimes nests the actual patch under changes/update/item.
+  const nested =
+    (patch.changes && typeof patch.changes === "object" && patch.changes) ||
+    (patch.update && typeof patch.update === "object" && patch.update) ||
+    (patch.item && typeof patch.item === "object" && patch.item) ||
+    patch;
+
+  const clean: Record<string, any> = {};
+  const allowed = [
+    "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry",
+    "width", "height", "strokeWidth", "points", "d", "text", "size", "weight",
+    "color", "fill", "fillOpacity", "lineCap", "lineJoin", "primary", "secondary",
+    "accent", "outline", "label", "scale", "rotation", "tx", "ty",
+  ];
+
+  for (const key of allowed) {
+    if (Object.prototype.hasOwnProperty.call(nested, key)) {
+      clean[key] = nested[key];
+    }
+  }
+
+  if (current.type === "path") {
+    return {
+      ...current,
+      ...clean,
+      tx: numberOr(clean.tx, current.tx ?? 0),
+      ty: numberOr(clean.ty, current.ty ?? 0),
+      scale: numberOr(clean.scale, current.scale ?? 1),
+      rotation: numberOr(clean.rotation, current.rotation ?? 0),
+    } as WhiteboardItem;
+  }
+
+
+  return { ...current, ...clean } as WhiteboardItem;
+}
+
+function findSceneItemId(
+  scene: Map<string, WhiteboardItem>,
+  requestedId: string
+) {
+  if (scene.has(requestedId)) return requestedId;
+  const wanted = requestedId.trim().toLowerCase();
+  if (!wanted) return null;
+
+  for (const [id, item] of scene.entries()) {
+    if (id.toLowerCase() === wanted) return id;
+  }
+
+  return null;
 }
 
 /* =========================================================
@@ -594,6 +963,259 @@ function Whiteboard({
   visible: boolean;
   active: boolean;
 }) {
+  const boardRef = useRef<HTMLDivElement | null>(null);
+  const previousItemsRef = useRef<Map<string, WhiteboardItem>>(new Map());
+
+  const itemKey = (item: WhiteboardItem, index: number) =>
+    item.id ?? `artist-item-${index}`;
+
+  const pathTransform = (item: Extract<WhiteboardItem, { type: "path" }>) =>
+    `translate(${item.tx ?? 0} ${item.ty ?? 0}) rotate(${item.rotation ?? 0}) scale(${item.scale ?? 1})`;
+
+  useEffect(() => {
+    if (!visible) return;
+
+    const root = boardRef.current;
+    if (!root) return;
+
+    const previous = previousItemsRef.current;
+    const current = new Map<string, WhiteboardItem>();
+
+    items.forEach((item, index) => {
+      current.set(itemKey(item, index), item);
+    });
+
+    root
+      .querySelectorAll<SVGGElement>("[data-anime-item]")
+      .forEach((node) => {
+        const id = node.dataset.animeItem;
+        if (!id) return;
+
+        const item = current.get(id);
+        const oldItem = previous.get(id);
+        if (!item) return;
+
+        animate(node, {
+          opacity: oldItem ? 1 : [0, 1],
+          scale: oldItem ? [0.99, 1] : [0.92, 1],
+          transformOrigin: "center center",
+          duration: oldItem ? 360 : 650,
+          ease: "out(3)",
+        });
+
+        if (item.type === "path" && !oldItem) {
+          const path = node.querySelector<SVGPathElement>("path");
+          if (path) {
+            path.style.strokeDasharray = "1";
+            path.style.strokeDashoffset = "1";
+            animate(path, {
+              strokeDashoffset: [1, 0],
+              duration: 850,
+              ease: "out(2)",
+            });
+          }
+        }
+
+        if (!oldItem) {
+          node
+            .querySelectorAll<SVGElement>(
+              "path,line,circle,ellipse,rect,polygon,text"
+            )
+            .forEach((stroke, strokeIndex) => {
+              const strokeColor = stroke.getAttribute("stroke");
+              if (strokeColor && strokeColor !== "none") {
+                stroke.style.strokeDasharray = "1";
+                stroke.style.strokeDashoffset = "1";
+                animate(stroke, {
+                  strokeDashoffset: [1, 0],
+                  duration: 620,
+                  delay: strokeIndex * 18,
+                  ease: "out(2)",
+                });
+              }
+            });
+        }
+
+        if (
+          item.type !== "text" &&
+          (item.color === "#ffd84d" || ("fill" in item ? item.fill : undefined) === "#ffd84d")
+        ) {
+          animate(node, {
+            scale: [1, 1.035, 1],
+            filter: ["brightness(1)", "brightness(1.15)", "brightness(1)"],
+            duration: 850,
+            ease: "inOutSine",
+          });
+        }
+      });
+
+    previous.forEach((_oldItem, id) => {
+      if (current.has(id)) return;
+
+      const node = Array.from(
+        root.querySelectorAll<SVGGElement>("[data-anime-item]")
+      ).find((candidate) => candidate.dataset.animeItem === id);
+
+      if (!node) return;
+
+      animate(node, {
+        opacity: [1, 0],
+        scale: [1, 0.92],
+        duration: 280,
+        ease: "in(3)",
+      });
+    });
+
+    previousItemsRef.current = current;
+  }, [items, visible]);
+
+  const renderArtistItem = (item: WhiteboardItem, index: number) => {
+    const key = itemKey(item, index);
+
+    const wrap = (child: ReactNode) => (
+      <g
+        key={key}
+        data-anime-item={key}
+        style={{
+          transformBox: "fill-box",
+          transformOrigin: "center center",
+          willChange: "transform, opacity, filter",
+        }}
+      >
+        {child}
+      </g>
+    );
+
+    const stroke = item.color ?? "#20242c";
+
+    if (item.type === "text") {
+      return wrap(
+        <text
+          x={item.x}
+          y={item.y}
+          fill={stroke}
+          fontSize={item.size ?? 30}
+          fontWeight={item.weight ?? 500}
+          className="board-draw"
+        >
+          {item.text}
+        </text>
+      );
+    }
+
+    if (item.type === "line") {
+      return wrap(
+        <line
+          x1={item.x1}
+          y1={item.y1}
+          x2={item.x2}
+          y2={item.y2}
+          stroke={stroke}
+          strokeWidth={item.width ?? 4}
+          strokeLinecap="round"
+          className="board-draw"
+        />
+      );
+    }
+
+    if (item.type === "arrow") {
+      return wrap(
+        <line
+          x1={item.x1}
+          y1={item.y1}
+          x2={item.x2}
+          y2={item.y2}
+          stroke={stroke}
+          strokeWidth={item.width ?? 4}
+          strokeLinecap="round"
+          markerEnd="url(#artist-arrow)"
+          className="board-draw"
+        />
+      );
+    }
+
+    if (item.type === "circle") {
+      return wrap(
+        <circle
+          cx={item.cx}
+          cy={item.cy}
+          r={item.r}
+          fill={item.fill ?? "none"}
+          fillOpacity={item.fillOpacity ?? 0}
+          stroke={stroke}
+          strokeWidth={item.width ?? 4}
+          className="board-draw"
+        />
+      );
+    }
+
+    if (item.type === "ellipse") {
+      return wrap(
+        <ellipse
+          cx={item.cx}
+          cy={item.cy}
+          rx={item.rx}
+          ry={item.ry}
+          fill={item.fill ?? "none"}
+          fillOpacity={item.fillOpacity ?? 0}
+          stroke={stroke}
+          strokeWidth={item.width ?? 4}
+          className="board-draw"
+        />
+      );
+    }
+
+    if (item.type === "rect") {
+      return wrap(
+        <rect
+          x={item.x}
+          y={item.y}
+          width={item.width}
+          height={item.height}
+          rx={item.rx ?? 0}
+          fill={item.fill ?? "none"}
+          fillOpacity={item.fillOpacity ?? 0}
+          stroke={stroke}
+          strokeWidth={item.strokeWidth ?? 4}
+          className="board-draw"
+        />
+      );
+    }
+
+    if (item.type === "polygon") {
+      return wrap(
+        <polygon
+          points={item.points}
+          fill={item.fill ?? "none"}
+          fillOpacity={item.fillOpacity ?? 0}
+          stroke={stroke}
+          strokeWidth={item.width ?? 4}
+          strokeLinejoin="round"
+          className="board-draw"
+        />
+      );
+    }
+
+    if (item.type === "path") {
+      return wrap(
+        <path
+          d={item.d}
+          transform={pathTransform(item)}
+          fill={item.fill ?? "none"}
+          fillOpacity={item.fillOpacity ?? 0}
+          stroke={stroke}
+          strokeWidth={item.width ?? 5}
+          strokeLinecap={item.lineCap ?? "round"}
+          strokeLinejoin={item.lineJoin ?? "round"}
+          pathLength={1}
+          className="board-draw"
+        />
+      );
+    }
+
+    return null;
+  };
+
   return (
     <section className={`whiteboard-panel ${visible ? "visible" : ""}`}>
       <div className="board-topline">
@@ -603,12 +1225,12 @@ function Whiteboard({
         </div>
 
         <div className="board-tools">
-          <span>AI TEACHER</span>
+          <span>AI TEACHER • ARTIST</span>
           <Icon name="board" size={16} />
         </div>
       </div>
 
-      <div className="board-canvas">
+      <div className="board-canvas" ref={boardRef}>
         <div className="board-grid" />
 
         {items.length === 0 ? (
@@ -616,128 +1238,40 @@ function Whiteboard({
             <div className="board-empty-icon">
               <Icon name="board" size={27} />
             </div>
-
-            <div className="board-empty-title">
-              Teacher&apos;s board
-            </div>
-
+            <div className="board-empty-title">Teacher&apos;s board</div>
             <div className="board-empty-copy">
-              The teacher will use this space to explain equations,
-              diagrams and important steps.
+              The teacher will draw colorful diagrams and explanations here.
             </div>
           </div>
         ) : (
           <svg
             className="board-svg"
-            viewBox="0 0 1000 650"
+            viewBox={`0 0 ${WHITEBOARD_WIDTH} ${WHITEBOARD_HEIGHT}`}
             preserveAspectRatio="none"
+            aria-hidden="true"
           >
-            {items.map((item, index) => {
-              if (item.type === "text") {
-                return (
-                  <text
-                    key={index}
-                    x={item.x}
-                    y={item.y}
-                    fontSize={item.size ?? 30}
-                    fontWeight={item.weight ?? 500}
-                    fill="currentColor"
-                    className="board-ink"
-                  >
-                    {item.text}
-                  </text>
-                );
-              }
+            <defs>
+              <marker
+                id="artist-arrow"
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
+              </marker>
+            </defs>
 
-              if (item.type === "line") {
-                return (
-                  <line
-                    key={index}
-                    x1={item.x1}
-                    y1={item.y1}
-                    x2={item.x2}
-                    y2={item.y2}
-                    stroke="currentColor"
-                    strokeWidth={item.width ?? 4}
-                    strokeLinecap="round"
-                    className="board-ink"
-                  />
-                );
-              }
-
-              if (item.type === "circle") {
-                return (
-                  <circle
-                    key={index}
-                    cx={item.cx}
-                    cy={item.cy}
-                    r={item.r}
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={item.width ?? 4}
-                    className="board-ink"
-                  />
-                );
-              }
-
-              if (item.type === "rect") {
-                return (
-                  <rect
-                    key={index}
-                    x={item.x}
-                    y={item.y}
-                    width={item.width}
-                    height={item.height}
-                    rx={item.rx ?? 12}
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={item.strokeWidth ?? 4}
-                    className="board-ink"
-                  />
-                );
-              }
-
-              return (
-                <g key={index} className="board-ink">
-                  <line
-                    x1={item.x1}
-                    y1={item.y1}
-                    x2={item.x2}
-                    y2={item.y2}
-                    stroke="currentColor"
-                    strokeWidth={item.width ?? 4}
-                    strokeLinecap="round"
-                  />
-
-                  <line
-                    x1={item.x2}
-                    y1={item.y2}
-                    x2={item.x2 - 16}
-                    y2={item.y2 - 7}
-                    stroke="currentColor"
-                    strokeWidth={item.width ?? 4}
-                    strokeLinecap="round"
-                  />
-
-                  <line
-                    x1={item.x2}
-                    y1={item.y2}
-                    x2={item.x2 - 6}
-                    y2={item.y2 - 17}
-                    stroke="currentColor"
-                    strokeWidth={item.width ?? 4}
-                    strokeLinecap="round"
-                  />
-                </g>
-              );
-            })}
+            {items.map(renderArtistItem)}
           </svg>
         )}
 
         {active && (
           <div className="board-writing-indicator">
             <span />
-            Teacher is writing
+            Teacher is drawing
           </div>
         )}
       </div>
@@ -753,9 +1287,11 @@ export default function TeacherPage() {
   const router = useRouter();
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const testVideoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const materialInputRef = useRef<HTMLInputElement | null>(null);
   const answerInputRef = useRef<HTMLInputElement | null>(null);
   const liveSessionRef = useRef<any>(null);
   const liveAudioContextRef = useRef<AudioContext | null>(null);
@@ -767,11 +1303,17 @@ export default function TeacherPage() {
   const frameCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const toolCallPendingRef = useRef(false);
+  const lastModelActivityAtRef = useRef(0);
   const connectedRef = useRef(false);
   const cameraOnRef = useRef(false);
   const micOnRef = useRef(false);
   const speakingTimerRef = useRef<number | null>(null);
   const lessonStartedRef = useRef(false);
+  const elapsedStartedAtRef = useRef<number | null>(null);
+  const learningStateHydratedRef = useRef(false);
+  const artistSceneRef = useRef<Map<string, WhiteboardItem>>(new Map());
+  const artistSceneCounterRef = useRef(0);
+  const handledToolCallIdsRef = useRef<Set<string>>(new Set());
 
   const [cameraOn, setCameraOn] = useState(false);
   const [micOn, setMicOn] = useState(false);
@@ -781,6 +1323,10 @@ export default function TeacherPage() {
   const [typingOpen, setTypingOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [testOpen, setTestOpen] = useState(false);
+  const [testQuestion, setTestQuestion] = useState("");
+  const [testActive, setTestActive] = useState(false);
+  const [testStatus, setTestStatus] = useState("Ready for a question");
+  const testQuestionInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
 
   const [teacherMood, setTeacherMood] =
@@ -794,6 +1340,32 @@ export default function TeacherPage() {
   const [answer, setAnswer] = useState("");
   const [elapsed, setElapsed] = useState(0);
   const [attentionWarning, setAttentionWarning] = useState(false);
+
+  // Core learning system state. It is persisted locally now and can later
+  // be mirrored to the student dashboard/database without changing the UI.
+  const [studyHubOpen, setStudyHubOpen] = useState(false);
+  const [learningMode, setLearningMode] =
+    useState<LearningMode>("learn");
+  const [materials, setMaterials] =
+    useState<StudyMaterial[]>([]);
+  const [mastery, setMastery] =
+    useState<MasteryRecord[]>([]);
+  const [studyPlan, setStudyPlan] =
+    useState<StudyPlanItem[]>([]);
+  const [quizQuestions, setQuizQuestions] =
+    useState<QuizQuestion[]>([]);
+  const [currentTopic, setCurrentTopic] =
+    useState("General learning");
+  const [syllabusText, setSyllabusText] =
+    useState("");
+  const [homeworkText, setHomeworkText] =
+    useState("");
+  const [studyMaterialText, setStudyMaterialText] =
+    useState("");
+  const [studyHubTab, setStudyHubTab] =
+    useState("overview");
+  const [examDate, setExamDate] =
+    useState("");
 
   const [whiteboardActive, setWhiteboardActive] = useState(false);
   const [whiteboardItems, setWhiteboardItems] = useState<
@@ -809,12 +1381,112 @@ export default function TeacherPage() {
   ======================================================= */
 
   useEffect(() => {
+    if (!lessonConnected) return;
+
+    elapsedStartedAtRef.current =
+      elapsedStartedAtRef.current ?? Date.now() - elapsed * 1000;
+
     const timer = window.setInterval(() => {
-      setElapsed((value) => value + 1);
+      if (!lessonStartedRef.current) return;
+
+      const startedAt =
+        elapsedStartedAtRef.current ?? Date.now();
+
+      setElapsed(
+        Math.max(
+          0,
+          Math.floor((Date.now() - startedAt) / 1000)
+        )
+      );
     }, 1000);
 
     return () => window.clearInterval(timer);
+  }, [lessonConnected]);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(
+        "ai-teacher-learning-state"
+      );
+
+      if (raw) {
+        const saved = JSON.parse(raw);
+
+        if (Array.isArray(saved.materials)) {
+          setMaterials(saved.materials);
+        }
+
+        if (Array.isArray(saved.mastery)) {
+          setMastery(saved.mastery);
+        }
+
+        if (Array.isArray(saved.studyPlan)) {
+          setStudyPlan(saved.studyPlan);
+        }
+
+        if (Array.isArray(saved.quizQuestions)) {
+          setQuizQuestions(saved.quizQuestions);
+        }
+
+        if (typeof saved.currentTopic === "string") {
+          setCurrentTopic(saved.currentTopic);
+        }
+
+        if (typeof saved.syllabusText === "string") {
+          setSyllabusText(saved.syllabusText);
+        }
+
+        if (typeof saved.homeworkText === "string") {
+          setHomeworkText(saved.homeworkText);
+        }
+
+        if (typeof saved.examDate === "string") {
+          setExamDate(saved.examDate);
+        }
+      }
+    } catch (error) {
+      console.warn(
+        "Learning state restore failed",
+        error
+      );
+    } finally {
+      learningStateHydratedRef.current = true;
+    }
   }, []);
+
+  useEffect(() => {
+    if (!learningStateHydratedRef.current) return;
+
+    try {
+      window.localStorage.setItem(
+        "ai-teacher-learning-state",
+        JSON.stringify({
+          materials,
+          mastery,
+          studyPlan,
+          quizQuestions,
+          currentTopic,
+          syllabusText,
+          homeworkText,
+          examDate,
+        })
+      );
+    } catch (error) {
+      console.warn(
+        "Learning state save failed",
+        error
+      );
+    }
+  }, [
+    materials,
+    mastery,
+    studyPlan,
+    quizQuestions,
+    currentTopic,
+    syllabusText,
+    homeworkText,
+    examDate,
+  ]);
 
   /* =======================================================
      TEACHER TALKING ANIMATION
@@ -836,24 +1508,26 @@ export default function TeacherPage() {
   ======================================================= */
 
   useEffect(() => {
-    const video = videoRef.current;
+    const videos = [videoRef.current, testVideoRef.current].filter(
+      Boolean
+    ) as HTMLVideoElement[];
 
-    if (!video) return;
+    if (!videos.length) return;
 
     if (cameraOn && streamRef.current) {
-      video.srcObject = streamRef.current;
-      video.muted = true;
-      video.playsInline = true;
-
-      void video.play().catch(() => {});
+      videos.forEach((video) => {
+        video.srcObject = streamRef.current;
+        video.muted = true;
+        video.playsInline = true;
+        void video.play().catch(() => {});
+      });
     } else {
-      video.pause();
-
-      if (!cameraOn) {
-        video.srcObject = null;
-      }
+      videos.forEach((video) => {
+        video.pause();
+        if (!cameraOn) video.srcObject = null;
+      });
     }
-  }, [cameraOn]);
+  }, [cameraOn, testOpen]);
 
   /* =======================================================
      TAB ATTENTION
@@ -1016,7 +1690,12 @@ export default function TeacherPage() {
       }
 
       try {
-        session.sendRealtimeInput({ text });
+        const boardInstruction =
+          text.trim().length > 0
+            ? `IMPORTANT CLASSROOM RULE: Treat this as one teaching turn. For ANY non-empty student request, answer, question, correction, example, math problem, definition, explanation, or learning conversation, you MUST call artist_draw FIRST and put the useful content on the whiteboard. Do not merely describe what you would draw. Do not speak the answer before the artist_draw call. After the board tool returns, give ONE spoken answer only. Never repeat the same answer or final result twice. Student input: ${text}`
+            : text;
+
+        session.sendRealtimeInput({ text: boardInstruction });
         return true;
       } catch (error) {
         console.error(
@@ -1233,7 +1912,10 @@ export default function TeacherPage() {
       };
 
       source.connect(processor);
-      processor.connect(ctx.destination);
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
     },
     []
   );
@@ -1295,10 +1977,11 @@ export default function TeacherPage() {
 
       streamRef.current = null;
 
-      if (videoRef.current) {
-        videoRef.current.pause();
-        videoRef.current.srcObject = null;
-      }
+      [videoRef.current, testVideoRef.current].forEach((video) => {
+        if (!video) return;
+        video.pause();
+        video.srcObject = null;
+      });
 
       try {
         await liveAudioContextRef.current?.close();
@@ -1309,13 +1992,19 @@ export default function TeacherPage() {
 
       setMicOn(false);
       setCameraOn(false);
+      setElapsed(0);
+      elapsedStartedAtRef.current = null;
       setLessonConnected(false);
       setConnectionStatus("Ready to join");
       setTeacherSpeaking(false);
       setTeacherMood("neutral");
+      setTestActive(false);
+      setTestStatus("Ready for a question");
+      setTestQuestion("");
     },
     []
   );
+
 
   /* =======================================================
      LIVE TOOL CALL
@@ -1328,6 +2017,7 @@ export default function TeacherPage() {
         toolCall?.functionCalls ??
         toolCall?.functionCall ??
         [];
+
       const calls = Array.isArray(rawCalls)
         ? rawCalls
         : rawCalls
@@ -1341,41 +2031,202 @@ export default function TeacherPage() {
 
       console.log("GEMINI TOOL CALLS:", calls);
 
-      toolCallPendingRef.current = true;
+      // ALL tool calls are gated. In particular, artist_draw is BLOCKING, so
+      // microphone/camera frames must stop while Gemini is waiting for the
+      // board result. This prevents the live session from racing the tool call.
+      const blockingCalls = calls.length > 0;
+      toolCallPendingRef.current = blockingCalls;
 
       const responses: any[] = [];
 
       try {
         for (const call of calls) {
           try {
-            if (
-              call.name ===
-              "show_on_whiteboard"
-            ) {
-              const parsed =
-                extractWhiteboardPayload(call);
+            const callId = typeof call?.id === "string" ? call.id : "";
+            if (callId && handledToolCallIdsRef.current.has(callId)) {
+              console.warn("Ignoring duplicate Gemini tool call:", callId);
+              continue;
+            }
+            if (callId) {
+              handledToolCallIdsRef.current.add(callId);
+              if (handledToolCallIdsRef.current.size > 200) {
+                const first = handledToolCallIdsRef.current.values().next().value;
+                if (first) handledToolCallIdsRef.current.delete(first);
+              }
+            }
 
-              /*
-               * Always activate board even if Gemini
-               * gives us a partial payload.
-               */
+            if (call.name === "artist_draw") {
+              const artist = extractArtistPayload(call);
+
               setWhiteboardActive(true);
 
-              if (parsed.items.length > 0) {
-                setWhiteboardItems(
-                  parsed.items
-                );
-              } else {
-                console.warn(
-                  "Whiteboard tool returned no valid items:",
-                  call
-                );
+              if (artist.mode === "replace") {
+                artistSceneRef.current.clear();
               }
 
-              if (parsed.title) {
+              const applyItem = (rawItem: any) => {
+                const normalized = normalizeWhiteboardItem(rawItem);
+                if (!normalized) return;
+
+                const id =
+                  normalized.id ??
+                  `artist-${++artistSceneCounterRef.current}`;
+
+                artistSceneRef.current.set(id, {
+                  ...normalized,
+                  id,
+                } as WhiteboardItem);
+              };
+
+              for (const operation of artist.operations) {
+                const action = String(
+                  operation?.action ??
+                    operation?.type ??
+                    ""
+                ).toLowerCase();
+
+                const requestedId = String(
+                  operation?.targetId ??
+                    operation?.target ??
+                    operation?.id ??
+                    ""
+                ).trim();
+
+                const targetId = requestedId
+                  ? findSceneItemId(
+                      artistSceneRef.current,
+                      requestedId
+                    )
+                  : null;
+
+                if (action === "add" || action === "create") {
+                  applyItem(
+                    operation?.item ??
+                      operation?.object ??
+                      operation?.drawing ??
+                      operation
+                  );
+                  continue;
+                }
+
+                if (!targetId) continue;
+
+                if (action === "remove" || action === "delete") {
+                  artistSceneRef.current.delete(targetId);
+                  continue;
+                }
+
+                if (action === "move" || action === "translate") {
+                  const current =
+                    artistSceneRef.current.get(targetId);
+
+                  if (!current) continue;
+
+                  const dx = numberOr(
+                    operation?.dx ??
+                      operation?.deltaX ??
+                      operation?.xDelta,
+                    0
+                  );
+
+                  const dy = numberOr(
+                    operation?.dy ??
+                      operation?.deltaY ??
+                      operation?.yDelta,
+                    0
+                  );
+
+                  artistSceneRef.current.set(
+                    targetId,
+                    translateWhiteboardItem(current, dx, dy)
+                  );
+                  continue;
+                }
+
+                if (
+                  action === "update" ||
+                  action === "edit" ||
+                  action === "modify" ||
+                  action === "transform" ||
+                  action === "scale" ||
+                  action === "rotate" ||
+                  action === "color" ||
+                  action === "fill" ||
+                  action === "highlight" ||
+                  action === "focus"
+                ) {
+                  const current =
+                    artistSceneRef.current.get(targetId);
+
+                  if (!current) continue;
+
+                  let patch =
+                    operation?.changes ??
+                    operation?.update ??
+                    operation?.item ??
+                    operation;
+
+                  if (action === "scale") {
+                    patch = {
+                      ...(patch ?? {}),
+                      scale: numberOr(operation?.value, 1),
+                    };
+                  } else if (action === "rotate") {
+                    patch = {
+                      ...(patch ?? {}),
+                      rotation: numberOr(operation?.value, 0),
+                    };
+                  } else if (action === "color") {
+                    patch = {
+                      ...(patch ?? {}),
+                      color:
+                        operation?.color ??
+                        operation?.value,
+                    };
+                  } else if (action === "fill") {
+                    patch = {
+                      ...(patch ?? {}),
+                      fill:
+                        operation?.fill ??
+                        operation?.color ??
+                        operation?.value,
+                    };
+                  } else if (
+                    action === "highlight" ||
+                    action === "focus"
+                  ) {
+                    patch = {
+                      ...(patch ?? {}),
+                      color:
+                        operation?.color ??
+                        "#ffd84d",
+                    };
+                  }
+
+                  artistSceneRef.current.set(
+                    targetId,
+                    mergeWhiteboardItem(
+                      current,
+                      patch
+                    )
+                  );
+                }
+              }
+
+              for (const item of artist.items) {
+                applyItem(item);
+              }
+
+              const nextScene = Array.from(
+                artistSceneRef.current.values()
+              );
+
+              setWhiteboardItems(nextScene);
+
+              if (artist.title) {
                 setTeacherLine((previous) => ({
                   ...previous,
-                  text: parsed.title as string,
+                  text: artist.title as string,
                 }));
               }
 
@@ -1384,134 +2235,211 @@ export default function TeacherPage() {
                 name: call.name,
                 response: {
                   result:
-                    parsed.items.length > 0
-                      ? "Whiteboard updated successfully. Continue teaching using the board."
-                      : "Whiteboard opened, but no valid drawing items were received.",
+                    nextScene.length > 0
+                      ? `DRAWING COMPLETE. The board is rendered with ${nextScene.length} elements. Now answer the student's current request exactly ONCE in a concise natural spoken response. Do not repeat the question, explanation, or final answer. Do not ask for confirmation merely because the board changed.`
+                      : "DRAWING FAILED: the board has no valid elements. Do not pretend that it was drawn. Retry artist_draw with valid items, then answer the student exactly once.",
                 },
               });
 
               continue;
             }
 
-            if (
-              call.name ===
-              "clear_whiteboard"
-            ) {
+            if (call.name === "save_learning_state") {
+              const args = parseMaybeJson(call?.args ?? {});
+              const payload = parseMaybeJson(
+                args?.payload ?? args
+              );
+
+              if (payload?.topic) {
+                setCurrentTopic(String(payload.topic));
+              }
+
+              if (Array.isArray(payload?.mastery)) {
+                setMastery(
+                  payload.mastery.map((item: any) => ({
+                    topic: String(
+                      item.topic ?? "Unknown topic"
+                    ),
+                    score: clamp(
+                      numberOr(item.score, 0),
+                      0,
+                      100
+                    ),
+                    status:
+                      item.status === "strong" ||
+                      item.status === "improving"
+                        ? item.status
+                        : "weak",
+                    lastReviewed:
+                      typeof item.lastReviewed === "string"
+                        ? item.lastReviewed
+                        : new Date().toISOString(),
+                  }))
+                );
+              }
+
+              if (Array.isArray(payload?.studyPlan)) {
+                setStudyPlan(
+                  payload.studyPlan.map((item: any, index: number) => ({
+                    id: String(
+                      item.id ??
+                        `plan-${Date.now()}-${index}`
+                    ),
+                    title: String(
+                      item.title ?? "Study session"
+                    ),
+                    topic: String(
+                      item.topic ?? payload?.topic ?? "General learning"
+                    ),
+                    minutes: Math.max(
+                      1,
+                      Math.round(
+                        numberOr(item.minutes, 30)
+                      )
+                    ),
+                    completed:
+                      Boolean(item.completed),
+                  }))
+                );
+              }
+
+              if (typeof payload?.syllabusText === "string") {
+                setSyllabusText(payload.syllabusText);
+              }
+
+              if (typeof payload?.homeworkText === "string") {
+                setHomeworkText(payload.homeworkText);
+              }
+
+              if (typeof payload?.examDate === "string") {
+                setExamDate(payload.examDate);
+              }
+
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  result:
+                    "Learning state saved.",
+                },
+              });
+
+              continue;
+            }
+
+            if (call.name === "create_quiz") {
+              const args = parseMaybeJson(call?.args ?? {});
+              const payload = parseMaybeJson(
+                args?.payload ?? args
+              );
+
+              const questions = Array.isArray(
+                payload?.questions
+              )
+                ? payload.questions
+                : [];
+
+              setQuizQuestions(
+                questions
+                  .map((question: any, index: number) => ({
+                    id: String(
+                      question.id ??
+                        `quiz-${Date.now()}-${index}`
+                    ),
+                    question: String(
+                      question.question ?? ""
+                    ),
+                    answer:
+                      typeof question.answer === "string"
+                        ? question.answer
+                        : undefined,
+                    options: Array.isArray(question.options)
+                      ? question.options.map(String)
+                      : undefined,
+                  }))
+                  .filter(
+                    (q: QuizQuestion) => q.question
+                  )
+              );
+
+              setTestOpen(true);
+
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  result:
+                    "Quiz created and opened.",
+                },
+              });
+
+              continue;
+            }
+
+            if (call.name === "clear_whiteboard") {
               setWhiteboardItems([]);
+              artistSceneRef.current.clear();
               setWhiteboardActive(false);
 
               responses.push({
                 id: call.id,
                 name: call.name,
                 response: {
-                  result:
-                    "Whiteboard cleared.",
+                  result: "Whiteboard cleared.",
                 },
               });
 
               continue;
             }
 
-            if (
-              call.name ===
-              "set_teacher_expression"
-            ) {
-              const callArgs =
+            if (call.name === "set_teacher_expression") {
+              const args =
                 parseMaybeJson(call?.args ?? {});
-              const moodValue = String(
-                callArgs?.mood ??
-                  "neutral"
-              );
 
-              const mood: TeacherMood =
-                moodValue === "happy" ||
-                moodValue === "thinking" ||
-                moodValue === "angry" ||
-                moodValue === "urgent"
-                  ? moodValue
+              const mood =
+                args?.mood === "happy" ||
+                args?.mood === "thinking" ||
+                args?.mood === "angry" ||
+                args?.mood === "urgent"
+                  ? args.mood
                   : "neutral";
 
-              const line = String(
-                callArgs?.line ?? ""
-              );
+              const line =
+                typeof args?.line === "string"
+                  ? args.line
+                  : teacherLine.text;
 
-              setTeacher(
-                mood,
-                line || teacherLine.text,
-                true
-              );
+              setTeacher(mood, line, true);
 
               responses.push({
                 id: call.id,
                 name: call.name,
                 response: {
-                  result:
-                    "Teacher expression updated.",
+                  result: "Teacher expression updated.",
                 },
               });
 
               continue;
             }
 
-            if (
-              call.name ===
-              "save_lesson_note"
-            ) {
-              const callArgs =
-                parseMaybeJson(call?.args ?? {});
-              const note = String(
-                callArgs?.note ?? ""
-              ).trim();
-
-              if (note) {
-                setNotes((old) => {
-                  const initial =
-                    "Your teacher's important notes will appear here during the lesson.";
-
-                  return (
-                    old === initial
-                      ? note
-                      : `${old}\n${note}`
-                  ).trim();
-                });
-              }
-
-              responses.push({
-                id: call.id,
-                name: call.name,
-                response: {
-                  result:
-                    "Note saved.",
-                },
-              });
-
-              continue;
-            }
-
-            if (
-              call.name ===
-              "attention_alert"
-            ) {
-              const callArgs =
-                parseMaybeJson(call?.args ?? {});
-              const line = String(
-                callArgs?.line ??
-                  "Please focus on the lesson."
-              );
-
+            if (call.name === "attention_alert") {
               setAttentionWarning(true);
-              setTeacher(
-                "angry",
-                line,
-                true
-              );
+
+              const args =
+                parseMaybeJson(call?.args ?? {});
+
+              const line =
+                typeof args?.line === "string"
+                  ? args.line
+                  : "Focus on your lesson, please.";
+
+              setTeacher("angry", line, true);
 
               responses.push({
                 id: call.id,
                 name: call.name,
                 response: {
-                  result:
-                    "Attention warning shown.",
+                  result: "Attention alert shown.",
                 },
               });
 
@@ -1523,13 +2451,12 @@ export default function TeacherPage() {
               name: call.name,
               response: {
                 result:
-                  "Tool not recognized by client.",
+                  "Tool handled. Continue teaching naturally.",
               },
             });
           } catch (error) {
             console.error(
-              "Teacher tool error:",
-              call.name,
+              `Tool ${call.name} failed`,
               error
             );
 
@@ -1538,53 +2465,47 @@ export default function TeacherPage() {
               name: call.name,
               response: {
                 result:
-                  "Tool failed safely.",
+                  "The requested action failed locally. Continue teaching without stopping.",
               },
             });
           }
         }
 
         if (
-          liveSessionRef.current &&
-          responses.length
+          responses.length > 0 &&
+          liveSessionRef.current?.sendToolResponse
         ) {
           try {
-            await liveSessionRef.current.sendToolResponse(
-              {
-                functionResponses:
-                  responses,
-              }
-            );
+            liveSessionRef.current.sendToolResponse({
+              functionResponses: responses,
+            });
           } catch (error) {
             console.error(
-              "Tool response error",
+              "Tool response failed",
               error
             );
           }
         }
       } finally {
-        /*
-         * Important:
-         * realtime camera/mic input must be allowed
-         * again after the tool response.
-         */
-        toolCallPendingRef.current = false;
+        if (blockingCalls) {
+          toolCallPendingRef.current = false;
 
-        if (
-          connectedRef.current &&
-          cameraOnRef.current
-        ) {
-          startCameraFrames();
-        }
+          if (
+            connectedRef.current &&
+            cameraOnRef.current
+          ) {
+            startCameraFrames();
+          }
 
-        if (
-          connectedRef.current &&
-          micOnRef.current &&
-          audioStreamRef.current
-        ) {
-          startMicrophoneStreaming(
+          if (
+            connectedRef.current &&
+            micOnRef.current &&
             audioStreamRef.current
-          );
+          ) {
+            startMicrophoneStreaming(
+              audioStreamRef.current
+            );
+          }
         }
       }
     },
@@ -1647,16 +2568,48 @@ export default function TeacherPage() {
           {
             functionDeclarations: [
               {
-                name: "show_on_whiteboard",
+                name: "artist_draw",
+                behavior: "BLOCKING",
                 description:
-                  "MANDATORY for equations, math solutions, diagrams, graphs, geometry, tables, flowcharts, formulas, or visual explanations. Immediately prepare the actual whiteboard drawing. payload MUST be a JSON string containing title and items. Coordinates are 0-1000 x 0-650.",
+                  "MANDATORY FIRST ACTION FOR EVERY NON-TRIVIAL TEACHING TURN. Gemini is the artist. Before speaking any substantive answer, you MUST call this tool and create the actual colorful educational drawing/diagram/working on the whiteboard. Never say you will draw it; actually call the tool. This tool accepts a JSON string payload. Use many SVG-style items. You are NOT limited to squares/circles: use path/freehand with 8-40+ points or precise SVG Bézier d paths for organic and irregular shapes, polygons for polygonal shapes, ellipses for oval forms, and primitives only when they are truly correct. Use multiple coordinated paths for detailed objects, internal structures, highlights, labels and arrows. For math show every step. For science draw recognizable structures. For processes draw stages and arrows. Use rich colors and readable labels. Use mode=replace for a new explanation and add/update for continuation. Reuse ids when editing existing drawings. Do not produce the spoken answer before this tool call. After the tool response, speak exactly once and do not repeat the same answer.",
                 parameters: {
                   type: Type.OBJECT,
                   properties: {
                     payload: {
                       type: Type.STRING,
                       description:
-                        "JSON string containing title and items. Each item type is text, line, arrow, circle, or rect.",
+                        `JSON object with this shape: {"title":"short title","mode":"replace|add|update","items":[...],"operations":[...]}. Coordinates use x=0..1000 and y=0..650. Each item must have a type. Supported item types: text, line, arrow, circle, ellipse, rect, polygon, path, freehand. Path/freehand can use points:[{"x":100,"y":120},...] or d:"M ... Q ... C ...". Use 8-40+ points for organic contours. Each item may include id, color, fill, fillOpacity, width/strokeWidth, size/weight, x/y/x1/y1/x2/y2/cx/cy/r/rx/ry/width/height, points, d, closed, lineCap, lineJoin. Operations may use action add/create/update/edit/modify/move/remove/color/fill/highlight/scale/rotate, targetId, dx, dy, value, color, fill, item or changes. Return ONLY valid JSON in the payload string.`,
+                    },
+                  },
+                  required: ["payload"],
+                },
+              },
+              {
+                name: "save_learning_state",
+                description:
+                  "Save structured learning progress: topic mastery, study plan, homework, quiz results, syllabus progress, revision needs or exam preparation. payload MUST be a JSON string.",
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: {
+                    payload: {
+                      type: Type.STRING,
+                      description: "JSON learning-state payload.",
+                    },
+                  },
+                  required: ["payload"],
+                },
+              },
+              {
+                name: "create_quiz",
+                description:
+                  "Create a short adaptive quiz for the current lesson. Use in practice/test/revision/exam mode. payload MUST be JSON with questions.",
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: {
+                    payload: {
+                      type: Type.STRING,
+                      description:
+                        "JSON with questions array, topic and difficulty.",
                     },
                   },
                   required: ["payload"],
@@ -1734,54 +2687,122 @@ Speak naturally in the student's language. If the student speaks Hindi or Hingli
 
 This is a real live classroom, not a demo.
 
-You receive the student's microphone audio. When the camera is enabled, you also receive camera frames approximately once per second.
+You receive the student's microphone audio. When the camera is enabled, you receive camera frames approximately once per second.
 
-Use the camera frames when they are available to understand notebook work and attention.
+Use the camera only when frames are actually available.
 
-WHITEBOARD RULE:
-Whenever the student asks a question involving mathematics, an equation, solving a problem, a formula, algebra, geometry, graph, diagram, table, flow, or any concept that benefits from drawing, you MUST call show_on_whiteboard.
+CORE TEACHING BEHAVIOR:
+Teach continuously. Do not turn every explanation into a question.
+Ask one clear question only when a checkpoint is genuinely useful.
+Never repeatedly ask "Kya aapko samajh aaya?", "Samajh aaya?", or similar filler questions.
+During a story or visual explanation, do NOT stop to ask for confirmation. Finish the explanation first, then optionally ask one meaningful question.
+Never narrate tool names, JSON, actions, or internal instructions aloud.
 
-Do NOT merely say that you will use the board.
-Actually call show_on_whiteboard and provide useful drawing items.
+WHITEBOARD / GEMINI ARTIST:
+The whiteboard is the central teaching canvas. There is ONLY ONE visual tool: artist_draw.
 
-The board uses a 1000 x 650 coordinate system.
+BOARD-FIRST TEACHING RULE — ABSOLUTE:
+For EVERY non-trivial student turn, artist_draw is mandatory and must be the FIRST action before any substantive spoken answer. Never decide that a math problem, definition, correction, example, short question, or explanation is "too simple" for the board. Even 2+2=4 must be written/drawn on the board. The board is never optional during teaching.
+This includes:
+- step-by-step explanations
+- mathematics and calculations
+- equations and algebra
+- geometry and constructions
+- science concepts
+- definitions and examples
+- comparisons
+- processes and cycles
+- anatomy
+- graphs and tables
+- flowcharts
+- maps
+- worked problems
+- exam questions and corrections
+- revision summaries
+- any concept that can be represented visually
 
-Use:
-- text for equations and labels
-- line for normal lines
-- arrow for arrows
-- circle for circles
-- rect for boxes
+A simple connection greeting may be spoken without the board. After that, every student turn must use artist_draw first, including very small answers such as 2+2=4.
 
-For mathematics, show actual steps, not just the final answer.
+TEACH WHILE DRAWING:
+1. Decide what the student needs to see.
+2. Call artist_draw FIRST with the complete visual explanation.
+3. Wait for the tool result.
+4. Speak ONE answer only. Never repeat the same result or explanation after the tool result.
+4. For multi-step teaching, build the board step-by-step with mode='replace' for the first stage and mode='add'/'update' for later stages.
+5. Do not stop teaching just because the tool finished.
+6. Never ask "samajh aaya?" merely because a board update happened.
+
+ARTIST QUALITY CONTRACT:
+- Gemini itself creates every drawing. Do not use hardcoded local illustrations.
+- The board is NOT a slide/card generator and NOT a rectangle generator.
+- Use the correct geometry for the subject.
+- NEVER use a rectangle, rounded rectangle, or box as a substitute for an organic object.
+- NEVER draw a human, animal, plant, heart, brain, lung, leaf, cloud, mountain, molecule, cell, wave, hand, face or other organic/irregular object as a single primitive.
+- Organic/irregular objects MUST use multiple path/freehand elements with many points or smooth Bézier curves.
+- Use a combination of outer contour + internal structures + highlights/details + labels/arrows.
+- For freehand/organic contours, prefer a path/freehand item with 8–30+ meaningful points. The client will smooth those points into curves.
+- For complex diagrams, use many coordinated elements rather than one giant path.
+- Use polygons for real polygonal shapes, circles/ellipses for genuinely circular/oval structures, and rectangles only where a rectangle is actually the correct shape.
+- Use meaningful educational colors and contrasting dark outlines. Use fills where they improve comprehension.
+- Use labels, arrows, numbering and step markers when they teach something.
+- Make drawings large enough to read and well spaced across the board.
+- For mathematics, show the actual working line-by-line on the board, not only the final answer.
+- For a process, draw the stages and arrows connecting them.
+- For comparisons, draw both sides with clear labels.
+- For graphs, draw axes, scale, plotted values and labels.
+- For geometry, draw the actual geometry, not a text description.
+- For science/anatomy, draw recognizable structures with internal details.
+- If the current drawing already exists, modify it with stable ids instead of recreating duplicates.
+- Use mode='replace' for a genuinely new board explanation; use mode='add' or 'update' to continue the same lesson.
+- The board should look like a skilled teacher's colorful working whiteboard, not a UI diagram made from boxes.
+
+STORIES / NARRATIVE:
+If a story, poem or narrative is being taught, the teacher may still use the board for teaching structure, sequence, vocabulary, characters, theme, timeline or key points, but do not create a separate cinematic story scene. The teacher tells the story verbally and uses the board only to clarify learning.
+
+Never narrate tool names, JSON, internal actions or function arguments aloud.
+
+LEARNING SYSTEM:
+1. Study material: when the student provides a book, PDF, note or image, use it as the primary teaching source.
+2. Study planner: maintain a practical plan based on syllabus, available time, weak topics and exam date.
+3. Syllabus-aware teaching: reason from class/subject/chapter/topic.
+4. Adaptive difficulty: easier after repeated mistakes, harder after consistent success.
+5. Quiz generator: create short quizzes when useful.
+6. Teach-from-material: explain uploaded material rather than unrelated content.
+7. Spaced revision: revisit weak or older topics.
+8. Mastery tracking: save topic scores as weak, improving or strong.
+9. Work analysis: inspect uploaded work carefully and explain corrections.
+10. Exam preparation: prioritize syllabus coverage, timed questions and weak-topic revision.
+
+For mathematics, show actual steps, not only the final answer.
 
 Example:
-For 2x + 4 = 10, the board should show:
 2x + 4 = 10
 2x = 6
 x = 3
 
-Use a clear title and readable spacing.
-
 When checking an answer:
-- Correct: use set_teacher_expression with mood happy and say something like "Good! Correct."
-- Wrong: use angry but gentle and say "Answer galat hai. Ek baar phir socho."
-- Thinking/checking: use thinking.
-- Student is taking too long or stays silent after a question: use urgent and say "Jaldi answer do, syllabus complete karna hai."
+- Correct: happy and encouraging.
+- Wrong: angry but gentle, then explain the correction.
+- Thinking/checking: thinking.
+- Student is taking too long after a direct question: urgent and say "Jaldi answer do, syllabus bhi aage badhana hai."
 
-If the camera shows clear distraction, use attention_alert.
-
+If the camera clearly shows distraction, use attention_alert.
 Never shame the student.
-
-Ask one clear question at a time and wait for the answer.
 
 Do not claim to see the student unless a camera frame was actually received.
 
-The TEST button is reserved for a later feature.
+TEST MODE:
+- When the student sends a test topic/question through the TEST panel, treat it as the source/topic for an adaptive oral test.
+- Ask exactly ONE question at a time and wait for the student's answer by microphone or typed input.
+- Evaluate each answer before asking the next question. If correct, use a happy expression and briefly reinforce why. If wrong, use a gentle angry expression, explain the mistake, teach the correct method, then continue with the next question.
+- If the camera clearly shows the student looking at notes, another device, or otherwise cheating, use an angry but non-shaming expression and tell them to answer independently. Only make this claim when the camera frame actually supports it.
+- If the student is silent for too long after a test question, use urgent expression and say: "Jaldi answer do, syllabus bhi aage badhana hai."
+- Never dump all questions at once.
 
-When the student joins, greet them and ask what they want to learn.
+The TEST button opens this live test workspace.
+
+When the student joins, greet them warmly and ask what they want to learn.
 `;
-
         const session =
           await ai.live.connect({
             model:
@@ -1801,6 +2822,11 @@ When the student joins, greet them and ask what they want to learn.
                 {},
 
               tools,
+              toolConfig: {
+                functionCallingConfig: {
+                  mode: "AUTO",
+                },
+              },
             },
 
             callbacks: {
@@ -1808,6 +2834,8 @@ When the student joins, greet them and ask what they want to learn.
                 connectedRef.current = true;
                 lessonStartedRef.current = true;
 
+                setElapsed(0);
+                elapsedStartedAtRef.current = Date.now();
                 setLessonConnected(true);
                 setConnectionStatus(
                   "Connected"
@@ -1884,6 +2912,7 @@ When the student joins, greet them and ask what they want to learn.
                       "audio/pcm"
                     )
                   ) {
+                    lastModelActivityAtRef.current = Date.now();
                     playPcm24(data);
                   }
                 }
@@ -1894,6 +2923,7 @@ When the student joins, greet them and ask what they want to learn.
                     ?.text;
 
                 if (output) {
+                  lastModelActivityAtRef.current = Date.now();
                   setTeacherSpeaking(
                     true
                   );
@@ -1951,6 +2981,8 @@ When the student joins, greet them and ask what they want to learn.
                 frameTimerRef.current =
                   null;
 
+                setElapsed(0);
+                elapsedStartedAtRef.current = null;
                 setLessonConnected(
                   false
                 );
@@ -1980,6 +3012,8 @@ When the student joins, greet them and ask what they want to learn.
         connectedRef.current =
           false;
 
+        setElapsed(0);
+        elapsedStartedAtRef.current = null;
         setLessonConnected(
           false
         );
@@ -2048,20 +3082,13 @@ When the student joins, greet them and ask what they want to learn.
          * The video element is always mounted now,
          * so attaching the stream is reliable.
          */
-        if (videoRef.current) {
-          videoRef.current.srcObject =
-            stream;
-
-          videoRef.current.muted =
-            true;
-
-          videoRef.current.playsInline =
-            true;
-
-          try {
-            await videoRef.current.play();
-          } catch {}
-        }
+        [videoRef.current, testVideoRef.current].forEach((video) => {
+          if (!video) return;
+          video.srcObject = stream;
+          video.muted = true;
+          video.playsInline = true;
+          void video.play().catch(() => {});
+        });
 
         setTeacherLine({
           text:
@@ -2120,11 +3147,11 @@ When the student joins, greet them and ask what they want to learn.
       streamRef.current =
         null;
 
-      if (videoRef.current) {
-        videoRef.current.pause();
-        videoRef.current.srcObject =
-          null;
-      }
+      [videoRef.current, testVideoRef.current].forEach((video) => {
+        if (!video) return;
+        video.pause();
+        video.srcObject = null;
+      });
 
       setCameraOn(false);
     }, []);
@@ -2327,6 +3354,17 @@ When the student joins, greet them and ask what they want to learn.
         dataUrl
       );
 
+      setMaterials((old) => [
+        ...old.filter((item) => item.name !== file.name),
+        {
+          id: `${Date.now()}-${file.name}`,
+          name: file.name,
+          type: file.type || "image",
+          size: file.size,
+          addedAt: new Date().toISOString(),
+        },
+      ]);
+
       setTeacherMood(
         "thinking"
       );
@@ -2423,6 +3461,96 @@ When the student joins, greet them and ask what they want to learn.
     );
   };
 
+  const handleStudyMaterialUpload = async (
+    event: ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = event.target.files?.[0];
+
+    if (!file) return;
+
+    const material: StudyMaterial = {
+      id: `${Date.now()}-${file.name}`,
+      name: file.name,
+      type: file.type || "document",
+      size: file.size,
+      addedAt: new Date().toISOString(),
+    };
+
+    setMaterials((old) => [
+      ...old.filter((item) => item.name !== file.name),
+      material,
+    ]);
+
+    try {
+      if (
+        file.type.startsWith("text/") ||
+        file.name.endsWith(".md") ||
+        file.name.endsWith(".txt")
+      ) {
+        const content = await file.text();
+        setCurrentTopic(file.name);
+
+        if (connectedRef.current) {
+          sendTextToTeacher(
+            `The student uploaded a study material file named "${file.name}". Teach from this material as the primary source:
+${content.slice(0, 50000)}`
+          );
+        }
+
+        setTeacherLine({
+          text: "I have your study material. Let's learn from it.",
+          mood: "thinking",
+        });
+      } else if (file.type.startsWith("image/")) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () =>
+            typeof reader.result === "string"
+              ? resolve(reader.result)
+              : reject(new Error("Invalid image"));
+          reader.onerror = () =>
+            reject(reader.error ?? new Error("Image read failed"));
+          reader.readAsDataURL(file);
+        });
+
+        const base64 = dataUrl.split(",")[1];
+
+        if (base64 && connectedRef.current) {
+          liveSessionRef.current?.sendRealtimeInput({
+            video: {
+              data: base64,
+              mimeType: file.type,
+            },
+          });
+
+          liveSessionRef.current?.sendRealtimeInput({
+            text:
+              "This is a study material image. Read it carefully and teach from it.",
+          });
+        }
+      } else {
+        setTeacherLine({
+          text:
+            "I saved this material in the lesson library. For full document reading, connect the document parser/backend next.",
+          mood: "thinking",
+        });
+      }
+    } catch (error) {
+      console.error(
+        "Study material upload failed",
+        error
+      );
+
+      setTeacherLine({
+        text:
+          "I couldn't read that study material. Please try another file.",
+        mood: "neutral",
+      });
+    } finally {
+      event.target.value = "";
+    }
+  };
+
   /* =======================================================
      ANSWER
   ======================================================= */
@@ -2475,6 +3603,63 @@ When the student joins, greet them and ask what they want to learn.
     }
 
     setAnswer("");
+  };
+
+  /* =======================================================
+     LIVE TEST MODE
+  ======================================================= */
+
+  const sendTestQuestion = async () => {
+    const clean = testQuestion.trim();
+
+    if (!clean) {
+      testQuestionInputRef.current?.focus();
+      return;
+    }
+
+    try {
+      if (!connectedRef.current) {
+        await startLiveSession();
+
+        const startedAt = Date.now();
+        while (!connectedRef.current && Date.now() - startedAt < 7000) {
+          await new Promise((resolve) => window.setTimeout(resolve, 150));
+        }
+      }
+
+      if (!connectedRef.current) {
+        setTestStatus("Join the lesson first, then start the test.");
+        return;
+      }
+
+      setTestActive(true);
+      setTestStatus("Teacher is preparing question 1…");
+      setTeacher("thinking", "Let me prepare your test…", true);
+
+      const sent = sendTextToTeacher(
+        `TEST MODE START. The student's test topic/question is: "${clean}". Use this as the source for an adaptive oral test. Ask exactly ONE clear question first. Wait for the student's spoken or typed answer. Evaluate it, use set_teacher_expression for correct/wrong/slow behavior, explain briefly when needed, then ask the next question one at a time. Do not provide the full question list. If a useful visual diagram is needed for a test question, use artist_draw. The student can answer by microphone or Type.`
+      );
+
+      if (!sent) {
+        setTestStatus("I couldn't send the test question. Try again.");
+        return;
+      }
+
+      setTestQuestion("");
+    } catch (error) {
+      console.error("Test start failed", error);
+      setTestStatus("Test could not start. Please try again.");
+    }
+  };
+
+  const stopTest = () => {
+    setTestActive(false);
+    setTestStatus("Test stopped. Send another question to start again.");
+    if (connectedRef.current) {
+      sendTextToTeacher(
+        "End the current test mode. Return to normal classroom teaching and do not ask another test question unless the student starts a new test."
+      );
+    }
   };
 
   /* =======================================================
@@ -2930,8 +4115,77 @@ When the student joins, greet them and ask what they want to learn.
           height: 100%;
         }
 
-        .board-ink {
-          animation: inkAppear 420ms ease both;
+        .board-ink,
+        .board-draw {
+          animation: artistFade 320ms ease both;
+        }
+
+        .board-draw {
+          transform-box: fill-box;
+          transform-origin: center;
+        }
+
+        .scene-object {
+          transform-box: fill-box;
+          transform-origin: center;
+          transition: transform 760ms cubic-bezier(0.22, 0.72, 0.2, 1), opacity 420ms ease, filter 420ms ease;
+        }
+
+        .scene-object--highlight {
+          filter: drop-shadow(0 0 9px rgba(255, 216, 77, 0.9));
+        }
+
+        .scene-object--enter {
+          animation: sceneObjectEnter 520ms ease both;
+        }
+
+        @keyframes sceneObjectEnter {
+          from { opacity: 0; transform: scale(0.82); }
+          to { opacity: 1; transform: scale(1); }
+        }
+
+        path.board-draw,
+        line.board-draw,
+        circle.board-draw,
+        ellipse.board-draw,
+        polygon.board-draw,
+        rect.board-draw {
+          stroke-dasharray: 1;
+          stroke-dashoffset: 1;
+          animation:
+            artistStroke 620ms cubic-bezier(0.2, 0.75, 0.2, 1) both,
+            artistFade 260ms ease both;
+        }
+
+        .board-svg > *,
+        .board-svg > g > * {
+          transition: fill 420ms ease, stroke 420ms ease, opacity 420ms ease, transform 760ms cubic-bezier(0.22,0.72,0.2,1);
+        }
+
+        .board-label,
+        .board-text {
+          stroke-dasharray: none !important;
+          stroke-dashoffset: 0 !important;
+        }
+
+        @keyframes artistStroke {
+          from {
+            stroke-dashoffset: 1;
+          }
+          to {
+            stroke-dashoffset: 0;
+          }
+        }
+
+        @keyframes artistFade {
+          from {
+            opacity: 0;
+            transform: scale(0.985);
+          }
+          to {
+            opacity: 1;
+            transform: scale(1);
+          }
         }
 
         .board-writing-indicator {
@@ -3781,6 +5035,464 @@ When the student joins, greet them and ask what they want to learn.
           font-weight: 650;
         }
 
+        .study-button {
+          height: 40px;
+          display: flex;
+          align-items: center;
+          gap: 7px;
+          padding: 0 12px;
+          color: #e7e3ff;
+          background: rgba(141, 124, 255, 0.08);
+          border: 1px solid rgba(141, 124, 255, 0.22);
+          border-radius: 11px;
+          cursor: pointer;
+          font-size: 10px;
+          font-weight: 750;
+          letter-spacing: 0.08em;
+        }
+
+        .study-button:hover {
+          background: rgba(141, 124, 255, 0.14);
+        }
+
+        .study-hub {
+          position: absolute;
+          z-index: 60;
+          top: 86px;
+          right: 22px;
+          width: min(760px, calc(100vw - 44px));
+          max-height: calc(100dvh - 110px);
+          overflow: hidden;
+          border: 1px solid var(--line-strong);
+          border-radius: 18px;
+          background: rgba(11, 13, 17, 0.97);
+          backdrop-filter: blur(22px);
+          box-shadow: 0 30px 90px rgba(0, 0, 0, 0.52);
+          animation: panelIn 220ms ease;
+        }
+
+        .study-hub-head {
+          display: flex;
+          justify-content: space-between;
+          gap: 18px;
+          padding: 20px;
+          border-bottom: 1px solid var(--line);
+        }
+
+        .study-hub-kicker {
+          color: #777c88;
+          font-size: 9px;
+          font-weight: 800;
+          letter-spacing: 0.16em;
+        }
+
+        .study-hub h2 {
+          margin: 4px 0 5px;
+          font-size: 20px;
+          color: #f3f3f6;
+        }
+
+        .study-hub-head p {
+          margin: 0;
+          color: #858a95;
+          font-size: 11px;
+          line-height: 1.5;
+        }
+
+        .study-hub-close {
+          width: 32px;
+          height: 32px;
+          display: grid;
+          place-items: center;
+          color: #9296a0;
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid var(--line);
+          border-radius: 9px;
+          cursor: pointer;
+        }
+
+        .study-tabs {
+          display: flex;
+          gap: 4px;
+          padding: 10px 14px;
+          overflow: auto;
+          border-bottom: 1px solid var(--line);
+        }
+
+        .study-tabs button {
+          flex: 0 0 auto;
+          padding: 8px 10px;
+          color: #7f848e;
+          background: transparent;
+          border: 1px solid transparent;
+          border-radius: 8px;
+          cursor: pointer;
+          font-size: 10px;
+          text-transform: capitalize;
+        }
+
+        .study-tabs button.active {
+          color: #eeeaff;
+          background: rgba(141, 124, 255, 0.10);
+          border-color: rgba(141, 124, 255, 0.20);
+        }
+
+        .study-hub-body {
+          max-height: 58vh;
+          overflow: auto;
+          padding: 16px;
+        }
+
+        .study-overview {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 10px;
+        }
+
+        .study-stat {
+          padding: 13px;
+          border: 1px solid var(--line);
+          border-radius: 12px;
+          background: rgba(255, 255, 255, 0.025);
+        }
+
+        .study-stat span {
+          display: block;
+          color: #737883;
+          font-size: 9px;
+          margin-bottom: 6px;
+        }
+
+        .study-stat strong {
+          color: #e9e9ed;
+          font-size: 12px;
+          line-height: 1.35;
+        }
+
+        .mode-row {
+          grid-column: 1 / -1;
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+          padding-top: 4px;
+          color: #8b8f99;
+          font-size: 10px;
+        }
+
+        .mode-row span {
+          margin-right: 4px;
+        }
+
+        .mode-row button,
+        .study-section button {
+          padding: 9px 11px;
+          color: #cfd1d8;
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid var(--line);
+          border-radius: 9px;
+          cursor: pointer;
+          font-size: 10px;
+        }
+
+        .mode-row button.active {
+          color: #eeeaff;
+          border-color: rgba(141, 124, 255, 0.32);
+          background: rgba(141, 124, 255, 0.12);
+        }
+
+        .study-section {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+
+        .study-section label {
+          color: #9296a0;
+          font-size: 10px;
+          font-weight: 650;
+        }
+
+        .study-section textarea,
+        .study-section input[type="date"] {
+          width: 100%;
+          min-height: 90px;
+          resize: vertical;
+          outline: none;
+          border: 1px solid var(--line);
+          border-radius: 10px;
+          padding: 11px;
+          color: #e3e4e8;
+          background: rgba(255, 255, 255, 0.025);
+          font-size: 11px;
+        }
+
+        .study-section input[type="date"] {
+          min-height: 40px;
+          color-scheme: dark;
+        }
+
+        .study-section button {
+          align-self: flex-start;
+          color: #f0edff;
+          background: rgba(118, 102, 232, 0.16);
+          border-color: rgba(141, 124, 255, 0.26);
+        }
+
+        .study-list {
+          display: flex;
+          flex-direction: column;
+          gap: 7px;
+        }
+
+        .study-list > div,
+        .study-list > label {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 10px;
+          color: #c4c6cc;
+          background: rgba(255, 255, 255, 0.025);
+          border: 1px solid var(--line);
+          border-radius: 9px;
+          font-size: 10px;
+        }
+
+        .study-list span {
+          color: #7f848e;
+        }
+
+        .quiz-list {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          max-height: 55vh;
+          overflow: auto;
+        }
+
+        .quiz-question {
+          padding: 12px;
+          border: 1px solid var(--line);
+          border-radius: 10px;
+          background: rgba(255, 255, 255, 0.025);
+        }
+
+        .quiz-question strong {
+          display: block;
+          color: #e3e4e8;
+          font-size: 11px;
+          line-height: 1.45;
+          margin-bottom: 8px;
+        }
+
+        .quiz-question button {
+          width: 100%;
+          margin-top: 5px;
+          padding: 8px 10px;
+          text-align: left;
+          color: #bfc2ca;
+          background: rgba(255, 255, 255, 0.035);
+          border: 1px solid var(--line);
+          border-radius: 8px;
+          cursor: pointer;
+          font-size: 10px;
+        }
+
+        .quiz-question button:hover {
+          background: rgba(141, 124, 255, 0.09);
+          color: #eeeaff;
+        }
+
+        .test-panel-live {
+          width: min(460px, calc(100vw - 32px));
+          padding: 15px;
+        }
+
+        .test-panel-head {
+          display: flex;
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 12px;
+          margin-bottom: 12px;
+        }
+
+        .test-kicker {
+          color: #8176c9;
+          font-size: 8px;
+          font-weight: 800;
+          letter-spacing: 0.16em;
+          margin-bottom: 4px;
+        }
+
+        .test-panel-head h3 {
+          margin: 0;
+        }
+
+        .test-panel-head p {
+          margin: 5px 0 0;
+        }
+
+        .test-close {
+          width: 30px;
+          height: 30px;
+          display: grid;
+          place-items: center;
+          color: #8d919b;
+          background: rgba(255,255,255,0.04);
+          border: 1px solid var(--line);
+          border-radius: 8px;
+          cursor: pointer;
+        }
+
+        .test-call-stage {
+          display: grid;
+          grid-template-columns: 1.25fr 0.85fr;
+          gap: 8px;
+          height: 210px;
+          margin-bottom: 10px;
+        }
+
+        .test-teacher-tile,
+        .test-student-tile {
+          position: relative;
+          overflow: hidden;
+          min-width: 0;
+          border: 1px solid rgba(255,255,255,0.08);
+          border-radius: 12px;
+          background: #0a0c10;
+        }
+
+        .test-teacher-tile {
+          display: grid;
+          place-items: center;
+          background: radial-gradient(circle at 50% 40%, rgba(141,124,255,0.12), transparent 60%), #101219;
+        }
+
+        .test-teacher-tile .teacher-avatar {
+          width: 175px;
+          transform: translateY(12%);
+        }
+
+        .test-student-tile video {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          transform: scaleX(-1);
+          display: block;
+        }
+
+        .test-you-offline {
+          position: absolute;
+          inset: 0;
+          display: grid;
+          place-items: center;
+          color: #8b8f9a;
+          font-size: 12px;
+          font-weight: 750;
+          background: radial-gradient(circle, rgba(141,124,255,0.1), transparent 60%), #111319;
+        }
+
+        .test-tile-label {
+          position: absolute;
+          left: 8px;
+          bottom: 7px;
+          z-index: 5;
+          padding: 4px 6px;
+          border-radius: 6px;
+          color: #e1e2e6;
+          background: rgba(0,0,0,0.58);
+          font-size: 8px;
+          font-weight: 750;
+          letter-spacing: 0.08em;
+        }
+
+        .test-question-form {
+          display: flex;
+          gap: 7px;
+          padding: 7px;
+          border: 1px solid var(--line);
+          border-radius: 10px;
+          background: rgba(255,255,255,0.025);
+        }
+
+        .test-question-form input {
+          flex: 1;
+          min-width: 0;
+          height: 36px;
+          padding: 0 8px;
+          outline: none;
+          border: 0;
+          color: #e8e9ed;
+          background: transparent;
+          font-size: 10px;
+        }
+
+        .test-question-form input::placeholder {
+          color: #666b75;
+        }
+
+        .test-send-question {
+          height: 36px;
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          padding: 0 10px;
+          color: #f3f0ff;
+          background: #7666e8;
+          border-radius: 8px;
+          cursor: pointer;
+          font-size: 9px;
+          font-weight: 700;
+        }
+
+        .test-controls {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 6px;
+          margin-top: 8px;
+        }
+
+        .test-control {
+          min-width: 0;
+          min-height: 36px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 5px;
+          padding: 0 6px;
+          color: #aeb1ba;
+          background: rgba(255,255,255,0.035);
+          border: 1px solid rgba(255,255,255,0.07);
+          border-radius: 8px;
+          cursor: pointer;
+          font-size: 8px;
+          font-weight: 650;
+        }
+
+        .test-control.active {
+          color: #ddd9ff;
+          border-color: rgba(141,124,255,0.28);
+          background: rgba(141,124,255,0.10);
+        }
+
+        .test-control.danger {
+          color: #dfb4b7;
+          border-color: rgba(188,70,78,0.18);
+          background: rgba(130,43,48,0.08);
+        }
+
+        .test-control.stop {
+          color: #efb8bc;
+        }
+
+        .test-hint {
+          margin-top: 8px;
+          color: #686d77;
+          font-size: 8px;
+          line-height: 1.45;
+        }
+
         @media (max-width: 1050px) {
           .classroom {
             grid-template-columns:
@@ -3844,6 +5556,23 @@ When the student joins, greet them and ask what they want to learn.
 
           .live-indicator {
             display: none;
+          }
+        }
+
+        @media (max-width: 700px) {
+          .study-hub {
+            left: 10px;
+            right: 10px;
+            top: 78px;
+            width: auto;
+          }
+
+          .study-overview {
+            grid-template-columns: 1fr;
+          }
+
+          .mode-row {
+            grid-column: auto;
           }
         }
 
@@ -4002,7 +5731,9 @@ When the student joins, greet them and ask what they want to learn.
             transform: translateY(0);
           }
         }
-      `}</style>
+
+      `}
+</style>
 
       {/* TOP BAR */}
 
@@ -4025,7 +5756,7 @@ When the student joins, greet them and ask what they want to learn.
             </div>
 
             <div className="lesson-name">
-              Mathematics • Algebra
+             ALL SUBJECT
             </div>
           </div>
         </div>
@@ -4050,14 +5781,29 @@ When the student joins, greet them and ask what they want to learn.
           </div>
 
           <button
+            className="study-button"
+            onClick={() =>
+              setStudyHubOpen((value) => !value)
+            }
+            title="Open AI learning system"
+          >
+            <Icon name="spark" size={15} />
+            STUDY
+          </button>
+
+          <button
             className={`test-button ${
               testOpen ? "active" : ""
             }`}
-            onClick={() =>
-              setTestOpen(
-                (value) => !value
-              )
-            }
+            onClick={() => {
+              setTestOpen((value) => {
+                const next = !value;
+                if (next) {
+                  window.setTimeout(() => testQuestionInputRef.current?.focus(), 60);
+                }
+                return next;
+              });
+            }}
           >
             <Icon
               name="test"
@@ -4071,21 +5817,465 @@ When the student joins, greet them and ask what they want to learn.
       {/* TEST PANEL */}
 
       {testOpen && (
-        <div className="test-panel">
-          <h3>Lesson Test</h3>
+        <div className="test-panel test-panel-live">
+          <div className="test-panel-head">
+            <div>
+              <div className="test-kicker">LIVE ORAL TEST</div>
+              <h3>{testActive ? "Adaptive Test" : "Test your understanding"}</h3>
+              <p>{testStatus}</p>
+            </div>
+            <button
+              className="test-close"
+              onClick={() => setTestOpen(false)}
+              aria-label="Close test"
+            >
+              <Icon name="close" size={15} />
+            </button>
+          </div>
 
-          <p>
-            The test module will be
-            connected here later. Your
-            current classroom session will
-            stay active.
-          </p>
+          <div className="test-call-stage">
+            <div className="test-teacher-tile">
+              <TeacherAvatar
+                mood={teacherMood}
+                speaking={teacherSpeaking}
+              />
+              <span className="test-tile-label">AI TEACHER</span>
+            </div>
 
-          <div className="test-placeholder">
-            Test setup is coming next —
-            questions, timer, score and
-            teacher evaluation will live
-            here.
+            <div className="test-student-tile">
+              <video
+                ref={testVideoRef}
+                muted
+                playsInline
+                autoPlay
+                onLoadedMetadata={() => {
+                  void testVideoRef.current?.play().catch(() => {});
+                }}
+              />
+              {!cameraOn && <div className="test-you-offline">YOU</div>}
+              <span className="test-tile-label">YOU</span>
+            </div>
+          </div>
+
+          <form
+            className="test-question-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void sendTestQuestion();
+            }}
+          >
+            <input
+              ref={testQuestionInputRef}
+              value={testQuestion}
+              onChange={(event) => setTestQuestion(event.target.value)}
+              placeholder="Send a topic or question for the test…"
+              aria-label="Test topic or question"
+            />
+            <button type="submit" className="test-send-question">
+              <Icon name="send" size={16} />
+              Send question
+            </button>
+          </form>
+
+          <div className="test-controls">
+            <button
+              className={`test-control ${cameraOn ? "active" : "danger"}`}
+              onClick={() => void toggleCamera()}
+              type="button"
+            >
+              <Icon name={cameraOn ? "camera" : "cameraOff"} size={16} />
+              {cameraOn ? "Camera on" : "Camera off"}
+            </button>
+            <button
+              className={`test-control ${micOn ? "active" : "danger"}`}
+              onClick={() => void toggleMic()}
+              type="button"
+            >
+              <Icon name={micOn ? "mic" : "micOff"} size={16} />
+              {micOn ? "Mic on" : "Mic off"}
+            </button>
+            <button
+              className={`test-control ${typingOpen ? "active" : ""}`}
+              onClick={() => {
+                setTypingOpen(true);
+                window.setTimeout(() => answerInputRef.current?.focus(), 50);
+              }}
+              type="button"
+            >
+              <Icon name="type" size={16} />
+              Type answer
+            </button>
+            {testActive && (
+              <button className="test-control stop" onClick={stopTest} type="button">
+                <Icon name="close" size={16} />
+                End test
+              </button>
+            )}
+          </div>
+
+          <div className="test-hint">
+            Speak or type your answer. The teacher checks one question at a time.
+            If camera is on, it can use received frames for attention and test behavior.
+          </div>
+        </div>
+      )}
+
+      {studyHubOpen && (
+        <div className="study-hub">
+          <div className="study-hub-head">
+            <div>
+              <div className="study-hub-kicker">
+                AI LEARNING SYSTEM
+              </div>
+              <h2>Teacher Hub</h2>
+              <p>
+                Plan, practice, revise and track mastery without leaving
+                the live classroom.
+              </p>
+            </div>
+
+            <button
+              className="study-hub-close"
+              onClick={() => setStudyHubOpen(false)}
+            >
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+
+          <div className="study-tabs">
+            {[
+              "overview",
+              "materials",
+              "plan",
+              "syllabus",
+              "practice",
+              "progress",
+              "exam",
+            ].map((tab) => (
+              <button
+                key={tab}
+                className={
+                  studyHubTab === tab ? "active" : ""
+                }
+                onClick={() => setStudyHubTab(tab)}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
+
+          <div className="study-hub-body">
+            {studyHubTab === "overview" && (
+              <div className="study-overview">
+                <div className="study-stat">
+                  <span>Current topic</span>
+                  <strong>{currentTopic}</strong>
+                </div>
+
+                <div className="study-stat">
+                  <span>Materials</span>
+                  <strong>{materials.length}</strong>
+                </div>
+
+                <div className="study-stat">
+                  <span>Strong / tracked</span>
+                  <strong>
+                    {
+                      mastery.filter(
+                        (m) => m.status === "strong"
+                      ).length
+                    }{" "}
+                    / {mastery.length}
+                  </strong>
+                </div>
+
+                <div className="study-stat">
+                  <span>Plan progress</span>
+                  <strong>
+                    {studyPlan.filter((p) => p.completed).length}{" "}
+                    / {studyPlan.length}
+                  </strong>
+                </div>
+
+                <div className="mode-row">
+                  <span>Learning mode</span>
+
+                  {(
+                    [
+                      "learn",
+                      "practice",
+                      "test",
+                      "revision",
+                      "exam",
+                    ] as LearningMode[]
+                  ).map((mode) => (
+                    <button
+                      key={mode}
+                      className={
+                        learningMode === mode
+                          ? "active"
+                          : ""
+                      }
+                      onClick={() => {
+                        setLearningMode(mode);
+
+                        if (connectedRef.current) {
+                          sendTextToTeacher(
+                            `Switch to ${mode} mode. Adapt the lesson accordingly.`
+                          );
+                        }
+                      }}
+                    >
+                      {mode}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {studyHubTab === "materials" && (
+              <div className="study-section">
+                <label>
+                  Material / textbook context
+                </label>
+
+                <textarea
+                  value={studyMaterialText}
+                  onChange={(event) =>
+                    setStudyMaterialText(
+                      event.target.value
+                    )
+                  }
+                  placeholder="Paste chapter name, notes, textbook text or instructions here..."
+                />
+
+                <button
+                  onClick={() =>
+                    materialInputRef.current?.click()
+                  }
+                >
+                  Upload study material
+                </button>
+
+                <input
+                  ref={materialInputRef}
+                  type="file"
+                  hidden
+                  accept="image/*,.txt,.md,.pdf,.doc,.docx"
+                  onChange={handleStudyMaterialUpload}
+                />
+
+                <button
+                  onClick={() => {
+                    const clean =
+                      studyMaterialText.trim();
+
+                    if (!clean) return;
+
+                    setCurrentTopic(
+                      clean.slice(0, 80)
+                    );
+
+                    if (connectedRef.current) {
+                      sendTextToTeacher(
+                        `Teach from this student-provided material. Use it as the primary source:
+${clean}`
+                      );
+                    }
+
+                    setStudyMaterialText("");
+                  }}
+                >
+                  Teach this material
+                </button>
+
+                <div className="study-list">
+                  {materials.map((material) => (
+                    <div key={material.id}>
+                      {material.name}
+                      <span>{material.type}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {studyHubTab === "plan" && (
+              <div className="study-section">
+                <button
+                  onClick={() => {
+                    if (connectedRef.current) {
+                      sendTextToTeacher(
+                        "Create a practical study plan from my syllabus, weak topics, lesson history and exam date. Save it with save_learning_state."
+                      );
+                    }
+                  }}
+                >
+                  Ask teacher to build my plan
+                </button>
+
+                <div className="study-list">
+                  {studyPlan.length ? (
+                    studyPlan.map((item) => (
+                      <label key={item.id}>
+                        <input
+                          type="checkbox"
+                          checked={item.completed}
+                          onChange={() =>
+                            setStudyPlan((old) =>
+                              old.map((plan) =>
+                                plan.id === item.id
+                                  ? {
+                                      ...plan,
+                                      completed:
+                                        !plan.completed,
+                                    }
+                                  : plan
+                              )
+                            )
+                          }
+                        />
+
+                        <span>
+                          {item.title} ·{" "}
+                          {item.minutes} min
+                        </span>
+                      </label>
+                    ))
+                  ) : (
+                    <div>
+                      No plan yet. Ask the teacher to build one.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {studyHubTab === "syllabus" && (
+              <div className="study-section">
+                <label>
+                  Syllabus / chapter map
+                </label>
+
+                <textarea
+                  value={syllabusText}
+                  onChange={(event) =>
+                    setSyllabusText(
+                      event.target.value
+                    )
+                  }
+                  placeholder="Class → Subject → Chapter → Topics..."
+                />
+
+                <button
+                  onClick={() => {
+                    if (connectedRef.current) {
+                      sendTextToTeacher(
+                        `Use this syllabus as the course map and teach from it. Do not jump randomly:
+${syllabusText}`
+                      );
+                    }
+                  }}
+                >
+                  Use syllabus in lesson
+                </button>
+              </div>
+            )}
+
+            {studyHubTab === "practice" && (
+              <div className="study-section">
+                <p>
+                  Adaptive practice uses your mastery records
+                  and current learning mode.
+                </p>
+
+                <button
+                  onClick={() => {
+                    if (connectedRef.current) {
+                      sendTextToTeacher(
+                        "Start adaptive practice. Use my weak topics first, ask one question at a time, check my answer, update mastery and create a short quiz when useful."
+                      );
+                    }
+                  }}
+                >
+                  Start adaptive practice
+                </button>
+
+                <button
+                  onClick={() => {
+                    if (connectedRef.current) {
+                      sendTextToTeacher(
+                        "Create a 5-question revision quiz focused only on my weakest topics. Use create_quiz."
+                      );
+                    }
+                  }}
+                >
+                  Revision quiz
+                </button>
+              </div>
+            )}
+
+            {studyHubTab === "progress" && (
+              <div className="study-section">
+                <div className="study-list">
+                  {mastery.length ? (
+                    mastery.map((item) => (
+                      <div key={item.topic}>
+                        <strong>{item.topic}</strong>
+                        <span>
+                          {item.score}% · {item.status}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <div>
+                      No mastery data yet. The teacher will
+                      build it during lessons.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {studyHubTab === "exam" && (
+              <div className="study-section">
+                <label>Exam date</label>
+
+                <input
+                  type="date"
+                  value={examDate}
+                  onChange={(event) =>
+                    setExamDate(event.target.value)
+                  }
+                />
+
+                <textarea
+                  value={homeworkText}
+                  onChange={(event) =>
+                    setHomeworkText(
+                      event.target.value
+                    )
+                  }
+                  placeholder="Homework / exam requirements..."
+                />
+
+                <button
+                  onClick={() => {
+                    if (connectedRef.current) {
+                      sendTextToTeacher(
+                        `Enter exam preparation mode. Exam date: ${
+                          examDate || "not specified"
+                        }. Requirements: ${
+                          homeworkText || "none"
+                        }. Cover the syllabus, prioritize weak topics, use timed test questions and track mastery.`
+                      );
+                    }
+                  }}
+                >
+                  Start exam preparation
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
