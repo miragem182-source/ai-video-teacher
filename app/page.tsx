@@ -404,7 +404,7 @@ function ClassroomPreview() {
           <div className="preview-actions">
             <span>Ask a question</span>
 
-            <Link href={isLoggedIn ? "/teacher" : "/login"} aria-label="Start lesson preview">
+            <Link href="/login" aria-label="Start lesson preview">
               <Icon name="arrow" size={16} />
             </Link>
           </div>
