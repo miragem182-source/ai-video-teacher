@@ -404,7 +404,7 @@ function ClassroomPreview() {
           <div className="preview-actions">
             <span>Ask a question</span>
 
-            <Link href="/login" aria-label="Start lesson preview">
+            <Link href={isLoggedIn ? "/teacher" : "/login"} aria-label="Start lesson preview">
               <Icon name="arrow" size={16} />
             </Link>
           </div>
@@ -2112,7 +2112,7 @@ export default function Home() {
                   Log in
                 </Link>
 
-                <Link href="/login" className="nav-cta">
+                <Link href={isLoggedIn ? "/teacher" : "/login"} className="nav-cta">
                   Start learning
                   <Icon name="arrow" size={14} />
                 </Link>
@@ -2199,7 +2199,7 @@ export default function Home() {
           </p>
 
           <div className="hero-buttons">
-            <Link href="/login" className="hero-primary">
+            <Link href={isLoggedIn ? "/teacher" : "/login"} className="hero-primary">
               Start a lesson
               <Icon name="arrow" size={16} />
             </Link>
