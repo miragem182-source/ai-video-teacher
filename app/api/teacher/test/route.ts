@@ -1,11 +1,23 @@
 import OpenAI from "openai";
 
-const client = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
-
 export async function GET() {
+  const apiKey = process.env.OPENAI_API_KEY;
+
+  if (!apiKey) {
+    return Response.json(
+      {
+        success: false,
+        error: "OpenAI test is not configured.",
+      },
+      { status: 503 }
+    );
+  }
+
   try {
+    const client = new OpenAI({
+      apiKey,
+    });
+
     const response = await client.responses.create({
       model: "gpt-6.2-astra",
       input:
