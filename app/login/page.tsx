@@ -276,7 +276,7 @@ export default function LoginPage() {
             </div>
 
             <div className="text-xs text-white/25">
-              © {new Date().getFullYear()} Tutaura
+           © 2026 Tutaura
             </div>
           </div>
         </section>

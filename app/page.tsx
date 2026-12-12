@@ -2358,7 +2358,7 @@ export default function Home() {
 
         <div className="footer-row">
           <span>
-            © {new Date().getFullYear()} Tutaura
+           © 2026 Tutaura
           </span>
 
           <div className="footer-links">

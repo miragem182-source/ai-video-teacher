@@ -2822,11 +2822,7 @@ When the student joins, greet them warmly and ask what they want to learn.
                 {},
 
               tools,
-              toolConfig: {
-                functionCallingConfig: {
-                  mode: "AUTO",
-                },
-              },
+          
             },
 
             callbacks: {
