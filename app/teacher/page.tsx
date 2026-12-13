@@ -2058,6 +2058,13 @@ export default function TeacherPage() {
             if (call.name === "artist_draw") {
               const artist = extractArtistPayload(call);
 
+              console.log("ARTIST_DRAW RECEIVED:", {
+                mode: artist.mode,
+                itemCount: artist.items.length,
+                operationCount: artist.operations.length,
+                title: artist.title,
+              });
+
               setWhiteboardActive(true);
 
               if (artist.mode === "replace") {
@@ -2575,13 +2582,106 @@ export default function TeacherPage() {
                 parameters: {
                   type: Type.OBJECT,
                   properties: {
-                    payload: {
+                    title: {
                       type: Type.STRING,
+                      description: "Short title for the board explanation.",
+                    },
+                    mode: {
+                      type: Type.STRING,
+                      enum: ["replace", "add", "update"],
                       description:
-                        `JSON object with this shape: {"title":"short title","mode":"replace|add|update","items":[...],"operations":[...]}. Coordinates use x=0..1000 and y=0..650. Each item must have a type. Supported item types: text, line, arrow, circle, ellipse, rect, polygon, path, freehand. Path/freehand can use points:[{"x":100,"y":120},...] or d:"M ... Q ... C ...". Use 8-40+ points for organic contours. Each item may include id, color, fill, fillOpacity, width/strokeWidth, size/weight, x/y/x1/y1/x2/y2/cx/cy/r/rx/ry/width/height, points, d, closed, lineCap, lineJoin. Operations may use action add/create/update/edit/modify/move/remove/color/fill/highlight/scale/rotate, targetId, dx, dy, value, color, fill, item or changes. Return ONLY valid JSON in the payload string.`,
+                        "Use replace for a new explanation, add/update to continue the existing drawing.",
+                    },
+                    items: {
+                      type: Type.ARRAY,
+                      description:
+                        "Actual SVG-style educational drawing elements. Use multiple coordinated elements. Do not limit drawings to squares/circles.",
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          type: {
+                            type: Type.STRING,
+                            enum: [
+                              "text",
+                              "line",
+                              "arrow",
+                              "circle",
+                              "ellipse",
+                              "rect",
+                              "polygon",
+                              "path",
+                              "freehand",
+                            ],
+                            description:
+                              "Choose the geometry that actually matches the subject. Use path/freehand or polygon for organic and irregular shapes.",
+                          },
+                          x: { type: Type.NUMBER },
+                          y: { type: Type.NUMBER },
+                          x1: { type: Type.NUMBER },
+                          y1: { type: Type.NUMBER },
+                          x2: { type: Type.NUMBER },
+                          y2: { type: Type.NUMBER },
+                          cx: { type: Type.NUMBER },
+                          cy: { type: Type.NUMBER },
+                          r: { type: Type.NUMBER },
+                          rx: { type: Type.NUMBER },
+                          ry: { type: Type.NUMBER },
+                          width: { type: Type.NUMBER },
+                          height: { type: Type.NUMBER },
+                          size: { type: Type.NUMBER },
+                          weight: { type: Type.NUMBER },
+                          strokeWidth: { type: Type.NUMBER },
+                          color: { type: Type.STRING },
+                          fill: { type: Type.STRING },
+                          fillOpacity: { type: Type.NUMBER },
+                          text: { type: Type.STRING },
+                          points: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                x: { type: Type.NUMBER },
+                                y: { type: Type.NUMBER },
+                              },
+                            },
+                            description:
+                              "For path/freehand, use 8-40+ meaningful points for organic contours.",
+                          },
+                          d: {
+                            type: Type.STRING,
+                            description:
+                              "SVG path data. Use M/L/Q/C commands for smooth curves and irregular forms.",
+                          },
+                          closed: { type: Type.BOOLEAN },
+                          lineCap: { type: Type.STRING },
+                          lineJoin: { type: Type.STRING },
+                        },
+                        required: ["type"],
+                      },
+                    },
+                    operations: {
+                      type: Type.ARRAY,
+                      description:
+                        "Optional edits to the current board using add/create/update/edit/modify/move/remove/color/fill/highlight/scale/rotate.",
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          action: { type: Type.STRING },
+                          type: { type: Type.STRING },
+                          targetId: { type: Type.STRING },
+                          dx: { type: Type.NUMBER },
+                          dy: { type: Type.NUMBER },
+                          value: { type: Type.NUMBER },
+                          color: { type: Type.STRING },
+                          fill: { type: Type.STRING },
+                          item: { type: Type.OBJECT },
+                          changes: { type: Type.OBJECT },
+                        },
+                      },
                     },
                   },
-                  required: ["payload"],
+                  required: ["mode", "items"],
                 },
               },
               {
